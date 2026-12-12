@@ -156,7 +156,7 @@ public final class VolumeStateDTO: NSObject, NSSecureCoding {
         if containsAny(lowerReason, ["device disconnected", "disconnected", "no longer attached", "unplugged"]) {
             return (.disconnected, .gray, .none)
         }
-        if containsAny(lowerReason, ["user ejected", "ejected by user"]) {
+        if containsAny(lowerReason, ["user unmounted", "unmounted by user", "user ejected", "ejected by user"]) {
             return (.ejected, .gray, .retryMount)
         }
         if containsAny(lowerReason, ["ignored", "unsupported non-ntfs", "non-ntfs"]) {
@@ -164,6 +164,10 @@ public final class VolumeStateDTO: NSObject, NSSecureCoding {
         }
         if containsAny(lowerReason, ["dirty", "hibernated", "unsafe", "windows cleanup", "windows fast startup", "encrypted", "bitlocker"]) {
             return (.unsafeNTFS, .red, .showWindowsCleanupGuidance)
+        }
+        if lowerReason.contains("automatic retries paused"),
+           containsAny(lowerReason, ["macfuse", "fuse", "mount_macfuse"]) {
+            return (.macFUSEUnavailable, .red, .retryMount)
         }
         if containsAny(lowerReason, ["macfuse", "fuse", "mount_macfuse"]) {
             return (.macFUSEUnavailable, .red, .showMacFUSEGuidance)
@@ -231,7 +235,7 @@ public final class ServiceStateDTO: NSObject, NSSecureCoding {
     }
 
     public var durabilityMode: MountDurabilityModeRaw {
-        MountDurabilityModeRaw(rawValue: durabilityModeRawValue) ?? .performance
+        MountDurabilityModeRaw(rawValue: durabilityModeRawValue) ?? .balanced
     }
 
     public var operation: ServiceOperationRaw {
@@ -245,7 +249,7 @@ public final class ServiceStateDTO: NSObject, NSSecureCoding {
         lastError: String,
         updatedAt: Date,
         notificationsEnabled: Bool,
-        durabilityModeRawValue: String = MountDurabilityModeRaw.performance.rawValue,
+        durabilityModeRawValue: String = MountDurabilityModeRaw.balanced.rawValue,
         warningCount: Int = 0,
         lastWarning: String = "",
         operation: ServiceOperationRaw = .idle,
@@ -273,7 +277,7 @@ public final class ServiceStateDTO: NSObject, NSSecureCoding {
         self.lastError = coder.decodeObject(of: NSString.self, forKey: "lastError") as String? ?? ""
         self.updatedAt = coder.decodeObject(of: NSDate.self, forKey: "updatedAt") as Date? ?? Date()
         self.notificationsEnabled = coder.decodeBool(forKey: "notificationsEnabled")
-        self.durabilityModeRawValue = coder.decodeObject(of: NSString.self, forKey: "durabilityModeRawValue") as String? ?? MountDurabilityModeRaw.performance.rawValue
+        self.durabilityModeRawValue = coder.decodeObject(of: NSString.self, forKey: "durabilityModeRawValue") as String? ?? MountDurabilityModeRaw.balanced.rawValue
         self.warningCount = coder.decodeInteger(forKey: "warningCount")
         self.lastWarning = coder.decodeObject(of: NSString.self, forKey: "lastWarning") as String? ?? ""
         self.operationRawValue = coder.decodeObject(of: NSString.self, forKey: "operationRawValue") as String? ?? ServiceOperationRaw.idle.rawValue
@@ -294,5 +298,51 @@ public final class ServiceStateDTO: NSObject, NSSecureCoding {
         coder.encode(operationRawValue, forKey: "operationRawValue")
         coder.encode(operationStartedAt, forKey: "operationStartedAt")
         coder.encode(operationMessage, forKey: "operationMessage")
+    }
+}
+
+@objcMembers
+public final class DashboardStateDTO: NSObject, NSSecureCoding {
+    public static let supportsSecureCoding: Bool = true
+
+    public let daemonInstanceIdentifier: String
+    public let generation: Int64
+    public let serviceState: ServiceStateDTO
+    public let volumeStates: [VolumeStateDTO]
+
+    public init(
+        daemonInstanceIdentifier: String,
+        generation: Int64,
+        serviceState: ServiceStateDTO,
+        volumeStates: [VolumeStateDTO]
+    ) {
+        self.daemonInstanceIdentifier = daemonInstanceIdentifier
+        self.generation = generation
+        self.serviceState = serviceState
+        self.volumeStates = volumeStates
+    }
+
+    public required init?(coder: NSCoder) {
+        guard let serviceState = coder.decodeObject(of: ServiceStateDTO.self, forKey: "serviceState") else {
+            return nil
+        }
+
+        self.daemonInstanceIdentifier = coder.decodeObject(
+            of: NSString.self,
+            forKey: "daemonInstanceIdentifier"
+        ) as String? ?? ""
+        self.generation = coder.decodeInt64(forKey: "generation")
+        self.serviceState = serviceState
+        self.volumeStates = coder.decodeObject(
+            of: [NSArray.self, VolumeStateDTO.self],
+            forKey: "volumeStates"
+        ) as? [VolumeStateDTO] ?? []
+    }
+
+    public func encode(with coder: NSCoder) {
+        coder.encode(daemonInstanceIdentifier, forKey: "daemonInstanceIdentifier")
+        coder.encode(generation, forKey: "generation")
+        coder.encode(serviceState, forKey: "serviceState")
+        coder.encode(volumeStates, forKey: "volumeStates")
     }
 }

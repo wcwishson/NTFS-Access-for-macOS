@@ -289,8 +289,10 @@ final class VolumeDashboardWindowController: NSWindowController, NSWindowDelegat
     @objc private func handleStartWithMacToggle() {
         let shouldEnable = startWithMacCheckbox.state == .on
         startWithMacCheckbox.isEnabled = false
+        startMinimizedCheckbox.isEnabled = false
         defer {
             startWithMacCheckbox.isEnabled = true
+            startMinimizedCheckbox.isEnabled = true
             refreshLaunchControls()
         }
 
@@ -302,13 +304,26 @@ final class VolumeDashboardWindowController: NSWindowController, NSWindowDelegat
     }
 
     @objc private func handleStartMinimizedToggle() {
-        launchPreferences.startMinimized = startMinimizedCheckbox.state == .on
-        refreshLaunchControls()
+        let shouldMinimize = startMinimizedCheckbox.state == .on
+        startWithMacCheckbox.isEnabled = false
+        startMinimizedCheckbox.isEnabled = false
+        defer {
+            startWithMacCheckbox.isEnabled = true
+            startMinimizedCheckbox.isEnabled = true
+            refreshLaunchControls()
+        }
+
+        do {
+            try launchPreferences.setStartMinimized(shouldMinimize)
+        } catch {
+            showLaunchPreferenceError(error)
+        }
     }
 
     private func refreshLaunchControls() {
-        startWithMacCheckbox.state = launchPreferences.isStartWithMacEnabled() ? .on : .off
-        startMinimizedCheckbox.state = launchPreferences.startMinimized ? .on : .off
+        let configuration = launchPreferences.configuration
+        startWithMacCheckbox.state = configuration.startWithMacEnabled ? .on : .off
+        startMinimizedCheckbox.state = configuration.startMinimized ? .on : .off
     }
 
     private func showLaunchPreferenceError(_ error: Error) {
@@ -513,7 +528,7 @@ private final class VolumeStatusRowView: NSView {
         openButton.isEnabled = !row.mountPoint.isEmpty
         openButton.bezelStyle = .rounded
 
-        let ejectButton = VolumeRowButton(title: "Eject", target: target, action: #selector(VolumeDashboardWindowController.handleEject(_:)), row: row)
+        let ejectButton = VolumeRowButton(title: "Unmount", target: target, action: #selector(VolumeDashboardWindowController.handleEject(_:)), row: row)
         ejectButton.isEnabled = !row.mountPoint.isEmpty
         ejectButton.bezelStyle = .rounded
 

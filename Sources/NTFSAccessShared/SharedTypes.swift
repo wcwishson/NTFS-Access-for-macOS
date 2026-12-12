@@ -20,6 +20,7 @@ public enum VolumeMode: String, CaseIterable, Sendable {
 
 public enum MountDurabilityModeRaw: String, CaseIterable, Sendable {
     case performance
+    case balanced
     case conservative
 }
 

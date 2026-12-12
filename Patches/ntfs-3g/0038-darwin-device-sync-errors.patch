@@ -1,0 +1,67 @@
+--- a/libntfs-3g/unix_io.c
++++ b/libntfs-3g/unix_io.c
+@@ -72,4 +72,9 @@
+ #endif
+ 
++#if defined(__APPLE__) || defined(__DARWIN__)
++static const char ntfsaccess_device_sync_marker[] __attribute__((used)) =
++	"NTFSAccessDeviceSyncErrors=full-v1";
++#endif
++
+ /**
+  * fsync replacement which makes every effort to try to get the data down to
+@@ -87,20 +92,20 @@
+ #  error "Mac OS X: F_FULLFSYNC is not defined. Either you didn't include fcntl.h or you're using an older, unsupported version of Mac OS X (pre-10.3)."
+ # endif
+-	/* 
+-	 * Apple has disabled fsync() for internal disk drives in OS X.
+-	 * To force a synchronization of disk contents, we use a Mac OS X
+-	 * specific fcntl, F_FULLFSYNC. 
+-	 */
++	/* Fall back only for devices without F_FULLFSYNC. A successful
++	 * plain fsync must never hide a failed data flush. */
++	errno = 0;
+ 	ret = fcntl(fildes, F_FULLFSYNC, NULL);
+-	if (ret) {
+-		/* 
+-		 * If we are not on a file system that supports this,
+-		 * then fall back to a plain fsync. 
+-		 */
+-		ret = fsync(fildes);
+-	}
+-#else
++	if (!ret)
++		return 0;
++	if (!errno)
++		errno = EIO;
++	if (errno != ENOTTY && errno != ENOTSUP &&
++			errno != EOPNOTSUPP && errno != ENOSYS)
++		return -1;
++#endif
++	errno = 0;
+ 	ret = fsync(fildes);
+-#endif
++	if (ret && !errno)
++		errno = EIO;
+ 	return ret;
+ }
+@@ -212,5 +217,7 @@
+ 	if (NDevDirty(dev))
+ 		if (ntfs_fsync(DEV_FD(dev))) {
++			int saved_errno = errno;
+ 			ntfs_log_perror("Failed to fsync device %s", dev->d_name);
++			errno = saved_errno;
+ 			return -1;
+ 		}
+@@ -338,7 +345,9 @@
+ 	if (!NDevReadOnly(dev)) {
+ 		res = ntfs_fsync(DEV_FD(dev));
+-		if (res)
++		if (res) {
++			int saved_errno = errno;
+ 			ntfs_log_perror("Failed to sync device %s", dev->d_name);
+-		else
++			errno = saved_errno;
++		} else
+ 			NDevClearDirty(dev);
+ 	}

@@ -1,5 +1,15 @@
+import CryptoKit
 import Foundation
 import NTFSAccessShared
+
+public enum MacFUSEReadiness: String, Equatable, Sendable {
+    case notInstalled = "not_installed"
+    case installedNotLoaded = "installed_not_loaded"
+    case restartRequired = "restart_required"
+    case runtimeUnknown = "runtime_unknown"
+    case versionMismatch = "version_mismatch"
+    case ready
+}
 
 public struct DependencyReport {
     public let operatingSystem: String
@@ -10,6 +20,10 @@ public struct DependencyReport {
     public let ntfsfixPath: String?
     public let ntfslabelPath: String?
     public let macFUSEHelperPath: String?
+    public let macFUSEInstalledVersion: String?
+    public let macFUSELoadedVersion: String?
+    public let macFUSEActiveAuxKCVersion: String?
+    public let macFUSEReadiness: MacFUSEReadiness
     public let formatterBundlePath: String?
     public let formatterBundleInstalled: Bool
     public let formatterPersonalityRegistered: Bool
@@ -23,6 +37,60 @@ public struct DependencyReport {
     public let mountIssues: [String]
     public let formatIssues: [String]
     public let advisoryNotes: [String]
+
+    public init(
+        operatingSystem: String,
+        architecture: String,
+        ntfs3gPath: String?,
+        ntfs3gProbePath: String?,
+        mkntfsPath: String?,
+        ntfsfixPath: String?,
+        ntfslabelPath: String?,
+        macFUSEHelperPath: String?,
+        macFUSEInstalledVersion: String? = nil,
+        macFUSELoadedVersion: String? = nil,
+        macFUSEActiveAuxKCVersion: String? = nil,
+        macFUSEReadiness: MacFUSEReadiness = .ready,
+        formatterBundlePath: String?,
+        formatterBundleInstalled: Bool,
+        formatterPersonalityRegistered: Bool,
+        formatterProbeOrders: [String: Int],
+        ntfsFormatterPersonalityName: String,
+        detectedNTFSPersonalities: [String],
+        installedAppSignatureDescription: String,
+        runningMountDaemonProgram: String?,
+        runningMountDaemonSignatureDescription: String,
+        installedMountWrapperUsesAppHelper: Bool,
+        mountIssues: [String],
+        formatIssues: [String],
+        advisoryNotes: [String]
+    ) {
+        self.operatingSystem = operatingSystem
+        self.architecture = architecture
+        self.ntfs3gPath = ntfs3gPath
+        self.ntfs3gProbePath = ntfs3gProbePath
+        self.mkntfsPath = mkntfsPath
+        self.ntfsfixPath = ntfsfixPath
+        self.ntfslabelPath = ntfslabelPath
+        self.macFUSEHelperPath = macFUSEHelperPath
+        self.macFUSEInstalledVersion = macFUSEInstalledVersion
+        self.macFUSELoadedVersion = macFUSELoadedVersion
+        self.macFUSEActiveAuxKCVersion = macFUSEActiveAuxKCVersion
+        self.macFUSEReadiness = macFUSEReadiness
+        self.formatterBundlePath = formatterBundlePath
+        self.formatterBundleInstalled = formatterBundleInstalled
+        self.formatterPersonalityRegistered = formatterPersonalityRegistered
+        self.formatterProbeOrders = formatterProbeOrders
+        self.ntfsFormatterPersonalityName = ntfsFormatterPersonalityName
+        self.detectedNTFSPersonalities = detectedNTFSPersonalities
+        self.installedAppSignatureDescription = installedAppSignatureDescription
+        self.runningMountDaemonProgram = runningMountDaemonProgram
+        self.runningMountDaemonSignatureDescription = runningMountDaemonSignatureDescription
+        self.installedMountWrapperUsesAppHelper = installedMountWrapperUsesAppHelper
+        self.mountIssues = mountIssues
+        self.formatIssues = formatIssues
+        self.advisoryNotes = advisoryNotes
+    }
 
     public var isHealthy: Bool {
         mountIssues.isEmpty && formatIssues.isEmpty
@@ -43,14 +111,17 @@ public struct DependencyReport {
 
 public enum MountDurabilityMode: String, Codable, CaseIterable, Sendable {
     case performance
+    case balanced
     case conservative
+
+    public static let defaultMode: MountDurabilityMode = .balanced
 
     public var sharedRawValue: String {
         rawValue
     }
 
     public init(sharedRawValue: String) {
-        self = MountDurabilityMode(rawValue: sharedRawValue) ?? .performance
+        self = MountDurabilityMode(rawValue: sharedRawValue) ?? Self.defaultMode
     }
 }
 
@@ -60,7 +131,7 @@ public struct DaemonSettings: Codable, Equatable, Sendable {
 
     public init(
         notificationsEnabled: Bool = true,
-        durabilityMode: MountDurabilityMode = .performance
+        durabilityMode: MountDurabilityMode = MountDurabilityMode.defaultMode
     ) {
         self.notificationsEnabled = notificationsEnabled
         self.durabilityMode = durabilityMode
@@ -74,6 +145,7 @@ public struct DiskVolume: Equatable {
     public let volumeUUID: String?
     public let diskUUID: String?
     public let mediaUUID: String?
+    public let physicalDriveIdentity: String?
     public let parentWholeDisk: String?
     public let parentWholeDiskName: String?
     public let partitionMapPartitionOffset: Int64?
@@ -85,7 +157,11 @@ public struct DiskVolume: Equatable {
     public let mountPoint: String?
     public let isMounted: Bool
     public let isWritable: Bool
-    public let isInternal: Bool
+    /// True when the source inventory supplied authoritative mount and write state.
+    /// Synthetic/test volumes and partial disk-list records leave this false so
+    /// the scanner can retain its slower direct-info verification path.
+    public let hasAuthoritativeMountState: Bool
+    public let isInternal: Bool?
 
     public init(
         deviceIdentifier: String,
@@ -94,6 +170,7 @@ public struct DiskVolume: Equatable {
         volumeUUID: String? = nil,
         diskUUID: String? = nil,
         mediaUUID: String? = nil,
+        physicalDriveIdentity: String? = nil,
         parentWholeDisk: String? = nil,
         parentWholeDiskName: String? = nil,
         partitionMapPartitionOffset: Int64? = nil,
@@ -105,13 +182,15 @@ public struct DiskVolume: Equatable {
         mountPoint: String?,
         isMounted: Bool,
         isWritable: Bool,
-        isInternal: Bool
+        hasAuthoritativeMountState: Bool = false,
+        isInternal: Bool?
     ) {
         self.deviceIdentifier = deviceIdentifier
         self.deviceNode = deviceNode
         self.volumeUUID = volumeUUID
         self.diskUUID = diskUUID
         self.mediaUUID = mediaUUID
+        self.physicalDriveIdentity = physicalDriveIdentity
         self.parentWholeDisk = parentWholeDisk
         self.parentWholeDiskName = parentWholeDiskName
         self.partitionMapPartitionOffset = partitionMapPartitionOffset
@@ -133,7 +212,81 @@ public struct DiskVolume: Equatable {
         self.mountPoint = mountPoint
         self.isMounted = isMounted
         self.isWritable = isWritable
+        self.hasAuthoritativeMountState = hasAuthoritativeMountState
         self.isInternal = isInternal
+    }
+
+    public var intrinsicStableIdentity: String {
+        DiskVolume.makeStableIdentity(
+            deviceIdentifier: deviceIdentifier,
+            volumeUUID: volumeUUID,
+            diskUUID: diskUUID,
+            mediaUUID: mediaUUID,
+            volumeName: volumeName,
+            filesystemType: filesystemType,
+            partitionMapPartitionOffset: partitionMapPartitionOffset,
+            size: size
+        )
+    }
+
+    public func matchesDurableIdentity(of candidate: DiskVolume) -> Bool {
+        guard isNTFS,
+              candidate.isNTFS,
+              hasDurableIdentity,
+              candidate.hasDurableIdentity else {
+            return false
+        }
+
+        var hasDurableEvidence = false
+        for (expectedValue, candidateValue) in [
+            (volumeUUID, candidate.volumeUUID),
+            (diskUUID, candidate.diskUUID),
+            (mediaUUID, candidate.mediaUUID)
+        ] {
+            guard let expectedValue, !expectedValue.isEmpty else {
+                continue
+            }
+            guard let candidateValue,
+                  expectedValue.caseInsensitiveCompare(candidateValue) == .orderedSame else {
+                return false
+            }
+            hasDurableEvidence = true
+        }
+
+        if let physicalDriveIdentity {
+            guard candidate.physicalDriveIdentity == physicalDriveIdentity else {
+                return false
+            }
+            hasDurableEvidence = true
+        }
+
+        if let partitionMapPartitionOffset {
+            guard candidate.partitionMapPartitionOffset == partitionMapPartitionOffset else {
+                return false
+            }
+        }
+
+        if let size {
+            guard candidate.size == size else {
+                return false
+            }
+        }
+
+        // BSD names and parent disk names are allocated dynamically and must
+        // not participate in durable matching. When UUIDs are unavailable,
+        // the physical-drive identity remains the durable evidence; any
+        // geometry supplied by both observations is still checked above.
+
+        // A BSD node is allocated dynamically and is deliberately never enough
+        // to authorize an eject or unmount by itself. Layout metadata narrows a
+        // match, but a replacement device can reproduce the same partition map.
+        return hasDurableEvidence
+    }
+
+    public var hasDurableIdentity: Bool {
+        [volumeUUID, diskUUID, mediaUUID, physicalDriveIdentity]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .contains(where: { !$0.isEmpty })
     }
 
     private static func makeStableIdentity(
@@ -156,7 +309,7 @@ public struct DiskVolume: Equatable {
             return "mediauuid-\(value)"
         }
         if let offset = partitionMapPartitionOffset, let size {
-            return "layout-\(normalizedIdentityComponent(volumeName))-\(offset)-\(size)"
+            return "layout-\(fallbackIdentityComponent(volumeName))-\(offset)-\(size)"
         }
         return deviceIdentifier
     }
@@ -178,6 +331,21 @@ public struct DiskVolume: Equatable {
         return cleaned.isEmpty ? "unknown" : cleaned
     }
 
+    private static func fallbackIdentityComponent(_ raw: String) -> String {
+        let canonical = raw.precomposedStringWithCanonicalMapping
+        let cleaned = normalizedIdentityComponent(canonical)
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
+        let needsDigest = canonical.unicodeScalars.contains { !allowed.contains($0) }
+            || cleaned.utf8.count > 64
+        guard needsDigest else {
+            return cleaned
+        }
+
+        let prefix = String(cleaned.prefix(64))
+        let digest = SHA256.hash(data: Data(canonical.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "\(prefix)-\(digest)"
+    }
+
     public var isNTFS: Bool {
         let loweredType = filesystemType?.lowercased()
         let loweredName = filesystemName?.lowercased()
@@ -187,7 +355,7 @@ public struct DiskVolume: Equatable {
     }
 
     public var isExternal: Bool {
-        !isInternal
+        isInternal == false
     }
 
     public var isManagedByNTFSAccessBundle: Bool {
@@ -197,7 +365,8 @@ public struct DiskVolume: Equatable {
     public func copyForMountState(
         mountPoint: String?,
         isMounted: Bool,
-        isWritable: Bool
+        isWritable: Bool,
+        hasAuthoritativeMountState: Bool? = nil
     ) -> DiskVolume {
         DiskVolume(
             deviceIdentifier: deviceIdentifier,
@@ -206,6 +375,7 @@ public struct DiskVolume: Equatable {
             volumeUUID: volumeUUID,
             diskUUID: diskUUID,
             mediaUUID: mediaUUID,
+            physicalDriveIdentity: physicalDriveIdentity,
             parentWholeDisk: parentWholeDisk,
             parentWholeDiskName: parentWholeDiskName,
             partitionMapPartitionOffset: partitionMapPartitionOffset,
@@ -217,6 +387,7 @@ public struct DiskVolume: Equatable {
             mountPoint: mountPoint,
             isMounted: isMounted,
             isWritable: isWritable,
+            hasAuthoritativeMountState: hasAuthoritativeMountState ?? self.hasAuthoritativeMountState,
             isInternal: isInternal
         )
     }
@@ -229,6 +400,7 @@ public struct DiskVolume: Equatable {
             volumeUUID: volumeUUID,
             diskUUID: diskUUID,
             mediaUUID: mediaUUID,
+            physicalDriveIdentity: physicalDriveIdentity,
             parentWholeDisk: parentWholeDisk,
             parentWholeDiskName: parentWholeDiskName,
             partitionMapPartitionOffset: partitionMapPartitionOffset,
@@ -240,6 +412,7 @@ public struct DiskVolume: Equatable {
             mountPoint: mountPoint,
             isMounted: isMounted,
             isWritable: isWritable,
+            hasAuthoritativeMountState: hasAuthoritativeMountState,
             isInternal: isInternal
         )
     }
@@ -247,13 +420,24 @@ public struct DiskVolume: Equatable {
     public func mergingPhysicalDriveMetadata(from fallback: DiskVolume) -> DiskVolume {
         mergingPhysicalDriveMetadata(
             parentWholeDisk: fallback.parentWholeDisk,
+            parentWholeDiskName: fallback.parentWholeDiskName,
+            fallbackPhysicalDriveIdentity: fallback.physicalDriveIdentity,
+            fallbackIsInternal: fallback.isInternal
+        )
+    }
+
+    public func mergingVerifiedDisplayMetadata(from fallback: DiskVolume) -> DiskVolume {
+        mergingPhysicalDriveMetadata(
+            parentWholeDisk: nil,
             parentWholeDiskName: fallback.parentWholeDiskName
         )
     }
 
     public func mergingPhysicalDriveMetadata(
         parentWholeDisk fallbackParentWholeDisk: String?,
-        parentWholeDiskName fallbackParentWholeDiskName: String?
+        parentWholeDiskName fallbackParentWholeDiskName: String?,
+        fallbackPhysicalDriveIdentity: String? = nil,
+        fallbackIsInternal: Bool? = nil
     ) -> DiskVolume {
         DiskVolume(
             deviceIdentifier: deviceIdentifier,
@@ -262,6 +446,7 @@ public struct DiskVolume: Equatable {
             volumeUUID: volumeUUID,
             diskUUID: diskUUID,
             mediaUUID: mediaUUID,
+            physicalDriveIdentity: physicalDriveIdentity ?? fallbackPhysicalDriveIdentity,
             parentWholeDisk: Self.nonEmpty(parentWholeDisk) ?? Self.nonEmpty(fallbackParentWholeDisk),
             parentWholeDiskName: Self.mergedWholeDiskName(
                 currentName: parentWholeDiskName,
@@ -277,7 +462,8 @@ public struct DiskVolume: Equatable {
             mountPoint: mountPoint,
             isMounted: isMounted,
             isWritable: isWritable,
-            isInternal: isInternal
+            hasAuthoritativeMountState: hasAuthoritativeMountState,
+            isInternal: isInternal ?? fallbackIsInternal
         )
     }
 
@@ -406,7 +592,7 @@ public struct ReconcileResult {
     public func serviceState(notificationsEnabled: Bool) -> ServiceStateDTO {
         serviceState(
             notificationsEnabled: notificationsEnabled,
-            durabilityMode: .performance
+            durabilityMode: MountDurabilityMode.defaultMode
         )
     }
 
@@ -429,6 +615,8 @@ public struct ReconcileResult {
 }
 
 public struct DaemonConfiguration {
+    public static let defaultScanIntervalSeconds: TimeInterval = 60
+
     public let mountRoot: String
     public let scanIntervalSeconds: TimeInterval
     public let manageExternalOnly: Bool
@@ -436,7 +624,7 @@ public struct DaemonConfiguration {
 
     public init(
         mountRoot: String = "/Volumes",
-        scanIntervalSeconds: TimeInterval = 3,
+        scanIntervalSeconds: TimeInterval = DaemonConfiguration.defaultScanIntervalSeconds,
         manageExternalOnly: Bool = true,
         attemptNativeReadOnlyTakeover: Bool = false
     ) {
@@ -449,6 +637,9 @@ public struct DaemonConfiguration {
 
 public enum NTFSAccessPaths {
     public static let appBundlePath = "/Applications/NTFS Access.app"
+    public static let privilegedRuntimePath = "/Library/NTFSAccess/PrivilegedRuntime"
+    public static let privilegedRuntimeExecutablePath = "\(privilegedRuntimePath)/Contents/MacOS/NTFSMenuApp"
+    public static let privilegedRuntimeCLIExecutablePath = "\(privilegedRuntimePath)/Contents/MacOS/ntfsaccessctl"
     public static let appBundledToolchainRootPath = "\(appBundlePath)/Contents/Library/NTFSAccess/toolchain"
     public static let appBundledToolchainBinPath = "\(appBundledToolchainRootPath)/bin"
     public static let appBundledToolchainSbinPath = "\(appBundledToolchainRootPath)/sbin"

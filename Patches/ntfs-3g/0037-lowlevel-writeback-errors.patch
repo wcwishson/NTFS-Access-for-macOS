@@ -1,0 +1,214 @@
+--- a/src/lowntfs-3g.c
++++ b/src/lowntfs-3g.c
+@@ -1850,6 +1850,33 @@
+ 	free(buf);
+ }
+ 
++static const char ntfsaccess_writeback_marker[] __attribute__((used)) =
++	"NTFSAccessWritebackErrors=close-v1";
++
++/* Some NTFS failures return a status without setting errno. */
++static int ntfsaccess_io_errno(void)
++{
++	return errno > 0 ? errno : EIO;
++}
++
++/* A successful write returns a byte count. Only a negative result is
++ * an earlier error that should take precedence over a failed close. */
++static int ntfsaccess_close_write_inode(ntfs_inode *ni, int result)
++{
++	if (ni) {
++		errno = 0;
++		if (ntfs_inode_close(ni) && result >= 0)
++			return -ntfsaccess_io_errno();
++	}
++	return result;
++}
++
++static int ntfsaccess_sync_device(void)
++{
++	errno = 0;
++	return ntfs_device_sync(ctx->vol->dev) ? ntfsaccess_io_errno() : 0;
++}
++
+ static void ntfsaccess_save_write_error(fuse_ino_t ino, int error)
+ {
+ 	struct open_file *file;
+@@ -1887,9 +1914,10 @@
+ 
+ 	of = (struct open_file*)(long)fi->fh;
+ 
++	errno = 0;
+ 	ni = ntfs_inode_open(ctx->vol, INODE(ino));
+ 	if (!ni) {
+-		res = -errno;
++		res = -ntfsaccess_io_errno();
+ 		goto exit;
+ 	}
+ 	if (ni->flags & FILE_ATTR_REPARSE_POINT) {
+@@ -1906,15 +1934,18 @@
+ #endif /* DISABLE_PLUGINS */
+ 		goto exit;
+ 	}
++	errno = 0;
+ 	na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+ 	if (!na) {
+-		res = -errno;
++		res = -ntfsaccess_io_errno();
+ 		goto exit;
+ 	}
+ 	while (size) {
+-		s64 ret = ntfs_attr_pwrite(na, offset, size, buf + total);
++		s64 ret;
++		errno = 0;
++		ret = ntfs_attr_pwrite(na, offset, size, buf + total);
+ 		if (ret <= 0 || ret > (s64)size) {
+-			res = ret < 0 && errno ? -errno : -EIO;
++			res = ret < 0 ? -ntfsaccess_io_errno() : -EIO;
+ 			goto exit;
+ 		}
+ 		size   -= ret;
+@@ -1941,8 +1972,7 @@
+ 		ntfs_attr_close(na);
+ 	if (res > 0)
+ 		set_archive(ni);
+-	if (ntfs_inode_close(ni))
+-		set_fuse_error(&res);
++	res = ntfsaccess_close_write_inode(ni, res);
+ 	if (res < 0) {
+ 		ntfsaccess_save_write_error(ino, -res);
+ 		fuse_reply_err(req, -res);
+@@ -2909,7 +2939,8 @@
+ 			of->state |= CLOSE_GHOST;
+ 			of->parent = parent;
+ 			of->ghost = ++ctx->latest_ghost;
+-			sprintf(ghostname,ghostformat,of->ghost);
++			snprintf(ghostname, sizeof(ghostname), ghostformat,
++					(unsigned long long)of->ghost);
+ 				/* Generate unicode filename. */
+ 			ugname = (ntfschar*)NULL;
+ 			ugname_len = ntfs_mbstoucs(ghostname, &ugname);
+@@ -3185,9 +3216,10 @@
+ 		res = 0;
+ 		goto out;
+ 	}
++	errno = 0;
+ 	ni = ntfs_inode_open(ctx->vol, INODE(ino));
+ 	if (!ni) {
+-		res = -errno;
++		res = -ntfsaccess_io_errno();
+ 		goto exit;
+ 	}
+ 	if (ni->flags & FILE_ATTR_REPARSE_POINT) {
+@@ -3205,17 +3237,24 @@
+ #endif /* DISABLE_PLUGINS */
+ 		goto exit;
+ 	}
++	errno = 0;
+ 	na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+ 	if (!na) {
+-		res = -errno;
++		res = -ntfsaccess_io_errno();
+ 		goto exit;
+ 	}
+ 	res = 0;
+-	if (of->state & CLOSE_COMPRESSED)
+-		res = ntfs_attr_pclose(na);
++	if (of->state & CLOSE_COMPRESSED) {
++		errno = 0;
++		if (ntfs_attr_pclose(na))
++			res = -ntfsaccess_io_errno();
++	}
+ #ifdef HAVE_SETXATTR	/* extended attributes interface required */
+-	if (of->state & CLOSE_ENCRYPTED)
+-		res = ntfs_efs_fixup_attribute(NULL, na);
++	if (of->state & CLOSE_ENCRYPTED) {
++		errno = 0;
++		if (ntfs_efs_fixup_attribute(NULL, na) && !res)
++			res = -ntfsaccess_io_errno();
++	}
+ #endif /* HAVE_SETXATTR */
+ #ifndef DISABLE_PLUGINS
+ stamps :
+@@ -3227,15 +3266,17 @@
+ exit:
+ 	if (na)
+ 		ntfs_attr_close(na);
+-	if (ntfs_inode_close(ni))
+-		set_fuse_error(&res);
+-out:    
+-	if (!res && of && of->write_error)
++	res = ntfsaccess_close_write_inode(ni, res);
++out:
++	if (res < 0)
++		ntfsaccess_save_write_error(ino, -res);
++	else if (of && of->write_error)
+ 		res = -of->write_error;
+ 		/* remove the associate ghost file (even if release failed) */
+ 	if (of) {
+ 		if (of->state & CLOSE_GHOST) {
+-			sprintf(ghostname,ghostformat,of->ghost);
++			snprintf(ghostname, sizeof(ghostname), ghostformat,
++					(unsigned long long)of->ghost);
+ 			ntfs_fuse_rm(req, of->parent, ghostname, RM_ANY);
+ 		}
+ 			/* remove from open files list */
+@@ -3285,30 +3326,30 @@
+ {
+ 	struct open_file *of;
+ 	ntfs_inode *ni;
+-	int res = 0;
++	int res = 0, sync_error;
+ 
+-	of = (struct open_file*)(long)fi->fh;
++	of = fi ? (struct open_file *)(long)fi->fh : NULL;
+ 	if (of && of->adaptive_mtime_dirty) {
++		errno = 0;
+ 		ni = ntfs_inode_open(ctx->vol, INODE(ino));
+ 		if (!ni)
+-			res = errno;
++			res = ntfsaccess_io_errno();
+ 		else {
+ 			ntfsaccess_lowlevel_adaptive_mtime_flush(of, ni);
+-			if (ntfs_inode_close(ni))
+-				res = errno;
++			res = -ntfsaccess_close_write_inode(ni, 0);
++			if (res)
++				of->adaptive_mtime_dirty = TRUE;
+ 		}
+ 	}
+-		/* sync the full device */
+-	if (!res && ntfs_device_sync(ctx->vol->dev))
+-		res = errno;
++	/* Attempt the device barrier even if updating the timestamp failed. */
++	sync_error = ntfsaccess_sync_device();
++	if (!res)
++		res = sync_error;
+ 	if (res)
+ 		ntfsaccess_save_write_error(ino, res);
+ 	else
+ 		res = ntfsaccess_pending_write_error(ino, of);
+-	if (res)
+-		fuse_reply_err(req, res);
+-	else
+-		fuse_reply_err(req, 0);
++	fuse_reply_err(req, res);
+ }
+ 
+ static void ntfs_fuse_fsyncdir(fuse_req_t req,
+@@ -3316,14 +3357,8 @@
+ 			int type __attribute__((unused)),
+ 			struct fuse_file_info *fi __attribute__((unused)))
+ {
+-	int res;
+-
+ 	/* Directory handles contain enumeration state, not file mtime state. */
+-	res = ntfs_device_sync(ctx->vol->dev);
+-	if (res)
+-		fuse_reply_err(req, errno);
+-	else
+-		fuse_reply_err(req, 0);
++	fuse_reply_err(req, ntfsaccess_sync_device());
+ }
+ 
+ #if defined(FUSE_INTERNAL) || (FUSE_VERSION >= 28)

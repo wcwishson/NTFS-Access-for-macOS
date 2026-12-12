@@ -29,8 +29,9 @@ final class MountConfigurationTests: XCTestCase {
         )
     }
 
-    func testReadWriteOptionSetsPreferMacStableOptionsWithVolumeName() {
+    func testDefaultReadWriteOptionSetsUseBalancedDurability() {
         let config = MountConfiguration()
+        XCTAssertEqual(config.durabilityMode, .balanced)
         let volume = DiskVolume(
             deviceIdentifier: "disk4s1",
             deviceNode: "/dev/disk4s1",
@@ -54,15 +55,79 @@ final class MountConfigurationTests: XCTestCase {
         XCTAssertTrue(firstOptions.contains("local"))
         XCTAssertTrue(firstOptions.contains("defer_permissions"))
         XCTAssertFalse(firstOptions.contains("default_permissions"))
+        XCTAssertFalse(firstOptions.contains("native_xattr"))
+        XCTAssertFalse(firstOptions.contains("streams_interface=openxattr"))
         XCTAssertTrue(firstOptions.contains("auto_xattr"))
         XCTAssertFalse(firstOptions.contains("noapplexattr"))
         XCTAssertFalse(firstOptions.contains("noappledouble"))
         XCTAssertTrue(firstOptions.contains("auto_cache"))
         XCTAssertTrue(firstOptions.contains("big_writes"))
         XCTAssertTrue(firstOptions.contains("nosyncwrites"))
-        XCTAssertTrue(firstOptions.contains("nosynconclose"))
+        XCTAssertFalse(firstOptions.contains("nosynconclose"))
         XCTAssertTrue(firstOptions.contains("iosize=1048576"))
-        XCTAssertTrue(firstOptions.contains("daemon_timeout=60"))
+        XCTAssertTrue(firstOptions.contains("daemon_timeout=180"))
+    }
+
+    func testReadWriteOptionSetsDoNotChangeExistingMetadataRepresentation() {
+        let config = MountConfiguration()
+        let volume = DiskVolume(
+            deviceIdentifier: "disk4s1",
+            deviceNode: "/dev/disk4s1",
+            volumeName: "Passport",
+            mediaName: "Passport",
+            filesystemType: "ntfs",
+            filesystemName: "Windows NT Filesystem",
+            mountPoint: nil,
+            isMounted: false,
+            isWritable: false,
+            isInternal: false
+        )
+
+        let optionSets = config.readWriteOptionSets(for: volume, user: ConsoleUser(uid: 501, gid: 20))
+
+        XCTAssertTrue(optionSets[0].contains("auto_xattr"))
+        XCTAssertFalse(optionSets.joined().contains("native_xattr"))
+        XCTAssertFalse(optionSets.joined().contains { $0.hasPrefix("streams_interface=") })
+    }
+
+    func testAdditionalMountOptionsAreAppliedOncePerFallbackSet() {
+        let config = MountConfiguration(
+            additionalOptions: ["custom_flag", "iosize=524288"]
+        )
+        let volume = DiskVolume(
+            deviceIdentifier: "disk4s1",
+            deviceNode: "/dev/disk4s1",
+            volumeName: "Passport",
+            mediaName: "Passport",
+            filesystemType: "ntfs",
+            filesystemName: "Windows NT Filesystem",
+            mountPoint: nil,
+            isMounted: false,
+            isWritable: false,
+            isInternal: false
+        )
+
+        for options in config.readWriteOptionSets(for: volume, user: ConsoleUser(uid: 501, gid: 20)) {
+            XCTAssertEqual(options.filter { $0 == "custom_flag" }.count, 1, options.joined(separator: ","))
+            XCTAssertEqual(options.filter { $0 == "iosize=524288" }.count, 1, options.joined(separator: ","))
+            XCTAssertFalse(options.contains("iosize=1048576"), options.joined(separator: ","))
+        }
+    }
+
+    func testSharedOptionBuilderUsesTheSameDurabilityPolicyWithoutConflictingKeys() {
+        let config = MountConfiguration(
+            additionalOptions: ["iosize=524288", "custom_flag"],
+            durabilityMode: .balanced
+        )
+        let options = config.readWriteOptionSets(
+            user: ConsoleUser(uid: 501, gid: 20),
+            volumeName: "Passport"
+        )
+
+        XCTAssertEqual(options[0].filter { $0.hasPrefix("iosize=") }, ["iosize=524288"])
+        XCTAssertTrue(options[0].contains("custom_flag"))
+        XCTAssertTrue(options[0].contains("nosyncwrites"))
+        XCTAssertFalse(options[0].contains("nosynconclose"))
     }
 
     func testReadWriteOptionSetsAllowFinderMetadataWrites() {
@@ -85,7 +150,7 @@ final class MountConfigurationTests: XCTestCase {
 
         XCTAssertTrue(flattened.contains("auto_xattr"))
         XCTAssertTrue(flattened.contains("nosyncwrites"))
-        XCTAssertTrue(flattened.contains("nosynconclose"))
+        XCTAssertFalse(flattened.contains("nosynconclose"))
         XCTAssertFalse(flattened.contains("noapplexattr"))
         XCTAssertFalse(flattened.contains("noappledouble"))
     }
@@ -109,6 +174,7 @@ final class MountConfigurationTests: XCTestCase {
 
         XCTAssertFalse(optionSets.isEmpty)
         for options in optionSets {
+            XCTAssertEqual(options.filter { $0.hasPrefix("daemon_timeout=") }, ["daemon_timeout=180"])
             XCTAssertTrue(options.contains("allow_other"), options.joined(separator: ","))
             XCTAssertTrue(options.contains("defer_permissions"), options.joined(separator: ","))
             XCTAssertFalse(options.contains("default_permissions"), options.joined(separator: ","))
@@ -163,8 +229,8 @@ final class MountConfigurationTests: XCTestCase {
         )
 
         let optionSets = config.readWriteOptionSets(for: volume, user: ConsoleUser(uid: 501, gid: 20))
-        XCTAssertTrue(optionSets.map { $0.joined(separator: ",") }.contains("allow_other,defer_permissions"))
-        XCTAssertTrue(optionSets.map { $0.joined(separator: ",") }.contains("allow_other,defer_permissions,volname=Passport"))
+        XCTAssertTrue(optionSets.map { $0.joined(separator: ",") }.contains("allow_other,defer_permissions,daemon_timeout=180"))
+        XCTAssertTrue(optionSets.map { $0.joined(separator: ",") }.contains("allow_other,defer_permissions,volname=Passport,daemon_timeout=180"))
     }
 
     func testConservativeDurabilityModeRemovesOnlyNoSyncWriteOptionsFromPreferredWritableMount() {
@@ -188,13 +254,57 @@ final class MountConfigurationTests: XCTestCase {
         XCTAssertTrue(firstOptions.contains("defer_permissions"))
         XCTAssertTrue(firstOptions.contains("volname=Passport"))
         XCTAssertTrue(firstOptions.contains("local"))
+        XCTAssertFalse(firstOptions.contains("native_xattr"))
+        XCTAssertFalse(firstOptions.contains("streams_interface=openxattr"))
         XCTAssertTrue(firstOptions.contains("auto_xattr"))
         XCTAssertTrue(firstOptions.contains("auto_cache"))
         XCTAssertTrue(firstOptions.contains("big_writes"))
         XCTAssertTrue(firstOptions.contains("noatime"))
         XCTAssertTrue(firstOptions.contains("iosize=1048576"))
-        XCTAssertTrue(firstOptions.contains("daemon_timeout=60"))
+        XCTAssertTrue(firstOptions.contains("daemon_timeout=180"))
         XCTAssertFalse(firstOptions.contains("nosyncwrites"))
+        XCTAssertFalse(firstOptions.contains("nosynconclose"))
+    }
+
+    func testExplicitPerformanceDurabilityModeRetainsNoSyncWriteOptions() {
+        let config = MountConfiguration(durabilityMode: .performance)
+        let volume = DiskVolume(
+            deviceIdentifier: "disk4s1",
+            deviceNode: "/dev/disk4s1",
+            volumeName: "Passport",
+            mediaName: "Passport",
+            filesystemType: "ntfs",
+            filesystemName: "Windows NT Filesystem",
+            mountPoint: nil,
+            isMounted: false,
+            isWritable: false,
+            isInternal: false
+        )
+
+        let firstOptions = config.readWriteOptionSets(for: volume, user: ConsoleUser(uid: 501, gid: 20))[0]
+
+        XCTAssertTrue(firstOptions.contains("nosyncwrites"))
+        XCTAssertTrue(firstOptions.contains("nosynconclose"))
+    }
+
+    func testBalancedDurabilityModeDisablesWriteSyncWithoutDisablingCloseSync() {
+        let config = MountConfiguration(durabilityMode: .balanced)
+        let volume = DiskVolume(
+            deviceIdentifier: "disk4s1",
+            deviceNode: "/dev/disk4s1",
+            volumeName: "Passport",
+            mediaName: "Passport",
+            filesystemType: "ntfs",
+            filesystemName: "Windows NT Filesystem",
+            mountPoint: nil,
+            isMounted: false,
+            isWritable: false,
+            isInternal: false
+        )
+
+        let firstOptions = config.readWriteOptionSets(for: volume, user: ConsoleUser(uid: 501, gid: 20))[0]
+
+        XCTAssertTrue(firstOptions.contains("nosyncwrites"))
         XCTAssertFalse(firstOptions.contains("nosynconclose"))
     }
 

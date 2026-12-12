@@ -9,6 +9,7 @@ public final class MountdXPCService: NSObject, NSXPCListenerDelegate, NTFSAccess
     private let settingsStore: DaemonSettingsStore
     private let orchestrator: NTFSOrchestrator
     private let authorizer: XPCMutatingAuthorizing
+    private let connectionAuthorizer: XPCConnectionAuthorizing
     private let rateLimiter: XPCMutationRateLimiting
     private let directClientIdentityProvider: () -> XPCClientIdentity
 
@@ -24,6 +25,7 @@ public final class MountdXPCService: NSObject, NSXPCListenerDelegate, NTFSAccess
             settingsStore: settingsStore,
             orchestrator: orchestrator,
             authorizer: MutatingXPCAuthorizer(),
+            connectionAuthorizer: XPCConnectionAuthorizer(),
             rateLimiter: XPCMutationRateLimiter(),
             directClientIdentityProvider: XPCClientIdentity.currentProcess
         )
@@ -35,6 +37,7 @@ public final class MountdXPCService: NSObject, NSXPCListenerDelegate, NTFSAccess
         settingsStore: DaemonSettingsStore,
         orchestrator: NTFSOrchestrator,
         authorizer: XPCMutatingAuthorizing,
+        connectionAuthorizer: XPCConnectionAuthorizing = XPCConnectionAuthorizer(),
         rateLimiter: XPCMutationRateLimiting,
         directClientIdentityProvider: @escaping () -> XPCClientIdentity = XPCClientIdentity.currentProcess
     ) {
@@ -43,15 +46,22 @@ public final class MountdXPCService: NSObject, NSXPCListenerDelegate, NTFSAccess
         self.settingsStore = settingsStore
         self.orchestrator = orchestrator
         self.authorizer = authorizer
+        self.connectionAuthorizer = connectionAuthorizer
         self.rateLimiter = rateLimiter
         self.directClientIdentityProvider = directClientIdentityProvider
     }
 
     public func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
+        let identity = XPCClientIdentity(connection: connection)
+        let authorization = connectionAuthorizer.authorization(for: identity)
+        guard authorization.allowed else {
+            Log.warning("Rejected XPC connection from \(identity.logDescription): \(authorization.reason)")
+            return false
+        }
         connection.exportedInterface = XPCInterfaceFactory.make()
         connection.exportedObject = MountdXPCSession(
             service: self,
-            identity: XPCClientIdentity(connection: connection)
+            identity: identity
         )
         connection.resume()
         return true
@@ -59,6 +69,10 @@ public final class MountdXPCService: NSObject, NSXPCListenerDelegate, NTFSAccess
 
     public func getServiceState(_ reply: @escaping (ServiceStateDTO) -> Void) {
         reply(stateStore.currentServiceState())
+    }
+
+    public func getDashboardState(_ reply: @escaping (DashboardStateDTO) -> Void) {
+        reply(stateStore.currentDashboardState())
     }
 
     public func scanNow(_ reply: @escaping (OperationResultDTO) -> Void) {
@@ -123,8 +137,19 @@ public final class MountdXPCService: NSObject, NSXPCListenerDelegate, NTFSAccess
         guard authorize(.ejectVolume, client: client, reply: reply) else {
             return
         }
-        runner.ejectVolumeBlocking(stableIdentity: stableIdentity)
-        reply(OperationResultDTO(success: true, message: "ejected"))
+        let result = runner.ejectVolumeBlocking(stableIdentity: stableIdentity)
+        let target = result.volumes.first {
+            $0.stableIdentity == stableIdentity || $0.deviceIdentifier == stableIdentity
+        }
+        let succeeded = result.lastError.isEmpty && target?.mode == .unmounted
+        let message = succeeded
+            ? "unmounted"
+            : operationFailureMessage(
+                result: result,
+                targetReason: target?.reason,
+                fallback: "Unmount did not leave the volume unmounted."
+            )
+        reply(OperationResultDTO(success: succeeded, message: message))
     }
 
     public func repairVolume(
@@ -180,9 +205,37 @@ public final class MountdXPCService: NSObject, NSXPCListenerDelegate, NTFSAccess
                 reply(OperationResultDTO(success: false, message: "Volume \(stableIdentity) is not actionable. Rescan first if the state changed."))
                 return
             }
-            runner.repairVolumeBlocking(stableIdentity: stableIdentity, reason: "repair \(action.rawValue)")
-            reply(OperationResultDTO(success: true, message: "repair completed"))
+            let result = runner.repairVolumeBlocking(
+                stableIdentity: stableIdentity,
+                reason: "repair \(action.rawValue)"
+            )
+            let target = result.volumes.first {
+                $0.stableIdentity == stableIdentity || $0.deviceIdentifier == stableIdentity
+            }
+            let succeeded = result.lastError.isEmpty && target?.mode == .readWrite
+            let message = succeeded
+                ? "repair completed"
+                : operationFailureMessage(
+                    result: result,
+                    targetReason: target?.reason,
+                    fallback: "Repair did not restore read-write access."
+                )
+            reply(OperationResultDTO(success: succeeded, message: message))
         }
+    }
+
+    private func operationFailureMessage(
+        result: ReconcileResult,
+        targetReason: String?,
+        fallback: String
+    ) -> String {
+        if !result.lastError.isEmpty {
+            return result.lastError
+        }
+        if let targetReason, !targetReason.isEmpty {
+            return targetReason
+        }
+        return fallback
     }
 
     public func setNotificationsEnabled(_ enabled: Bool, reply: @escaping (OperationResultDTO) -> Void) {
@@ -194,11 +247,9 @@ public final class MountdXPCService: NSObject, NSXPCListenerDelegate, NTFSAccess
             return
         }
         do {
-            let currentSettings = settingsStore.load()
-            try settingsStore.save(DaemonSettings(
-                notificationsEnabled: enabled,
-                durabilityMode: currentSettings.durabilityMode
-            ))
+            try settingsStore.update { settings in
+                settings.notificationsEnabled = enabled
+            }
             stateStore.setNotificationsEnabled(enabled)
             reply(OperationResultDTO(success: true, message: "notificationsEnabled=\(enabled)"))
         } catch {
@@ -220,15 +271,13 @@ public final class MountdXPCService: NSObject, NSXPCListenerDelegate, NTFSAccess
         }
 
         do {
-            let currentSettings = settingsStore.load()
-            try settingsStore.save(DaemonSettings(
-                notificationsEnabled: currentSettings.notificationsEnabled,
-                durabilityMode: mode
-            ))
+            try settingsStore.update { settings in
+                settings.durabilityMode = mode
+            }
             stateStore.setDurabilityMode(mode)
             reply(OperationResultDTO(
                 success: true,
-                message: "durabilityMode=\(mode.rawValue). Remount NTFS volumes for this to affect mount options."
+                message: "durabilityMode=\(mode.rawValue). New mounts and recoveries now use this mode; active mounts keep their current options until remounted."
             ))
         } catch {
             reply(OperationResultDTO(success: false, message: "Failed to persist durabilityMode=\(mode.rawValue): \(error.localizedDescription)"))
@@ -241,6 +290,10 @@ public final class MountdXPCService: NSObject, NSXPCListenerDelegate, NTFSAccess
 
     func sessionForTesting(identity: XPCClientIdentity) -> MountdXPCSession {
         MountdXPCSession(service: self, identity: identity)
+    }
+
+    func connectionAuthorizationForTesting(identity: XPCClientIdentity) -> XPCConnectionAuthorization {
+        connectionAuthorizer.authorization(for: identity)
     }
 
     private func authorize(
@@ -278,6 +331,10 @@ final class MountdXPCSession: NSObject, NTFSAccessXPCProtocol {
     init(service: MountdXPCService, identity: XPCClientIdentity) {
         self.service = service
         self.identity = identity
+    }
+
+    func getDashboardState(_ reply: @escaping (DashboardStateDTO) -> Void) {
+        service.getDashboardState(reply)
     }
 
     func getServiceState(_ reply: @escaping (ServiceStateDTO) -> Void) {
@@ -361,12 +418,20 @@ struct XPCClientIdentity: Equatable {
     let gid: gid_t
     let pid: pid_t
     let executablePath: String?
+    let kind: XPCClientKind
 
-    init(uid: uid_t, gid: gid_t, pid: pid_t = 0, executablePath: String? = nil) {
+    init(
+        uid: uid_t,
+        gid: gid_t,
+        pid: pid_t = 0,
+        executablePath: String? = nil,
+        kind: XPCClientKind? = nil
+    ) {
         self.uid = uid
         self.gid = gid
         self.pid = pid
         self.executablePath = executablePath
+        self.kind = kind ?? XPCClientKind(executablePath: executablePath)
     }
 
     init(connection: NSXPCConnection) {
@@ -389,7 +454,7 @@ struct XPCClientIdentity: Equatable {
     }
 
     var logDescription: String {
-        "uid=\(uid) gid=\(gid) pid=\(pid) path=\(executablePath ?? "unknown")"
+        "uid=\(uid) gid=\(gid) pid=\(pid) kind=\(kind.rawValue) path=\(executablePath ?? "unknown")"
     }
 
     private static func executablePath(for pid: pid_t) -> String? {
@@ -407,6 +472,35 @@ struct XPCClientIdentity: Equatable {
     }
 }
 
+struct XPCConnectionAuthorization {
+    let allowed: Bool
+    let reason: String
+
+    static let allowed = XPCConnectionAuthorization(allowed: true, reason: "allowed")
+}
+
+protocol XPCConnectionAuthorizing {
+    func authorization(for client: XPCClientIdentity) -> XPCConnectionAuthorization
+}
+
+struct XPCConnectionAuthorizer: XPCConnectionAuthorizing {
+    var consoleUserProvider: () -> ConsoleUser = ConsoleUser.current
+
+    func authorization(for client: XPCClientIdentity) -> XPCConnectionAuthorization {
+        guard client.kind.isInstalledClient else {
+            return XPCConnectionAuthorization(allowed: false, reason: "client is not running from an installed NTFS Access path")
+        }
+        if client.uid == 0 {
+            return .allowed
+        }
+        let consoleUser = consoleUserProvider()
+        guard consoleUser.uid != 0, client.uid == consoleUser.uid else {
+            return XPCConnectionAuthorization(allowed: false, reason: "detailed state is restricted to root or the signed-in console user")
+        }
+        return .allowed
+    }
+}
+
 struct XPCMutationAuthorization {
     let allowed: Bool
     let reason: String
@@ -420,11 +514,17 @@ protocol XPCMutatingAuthorizing {
 
 struct MutatingXPCAuthorizer: XPCMutatingAuthorizing {
     var consoleUserProvider: () -> ConsoleUser = ConsoleUser.current
-    var isAdminProvider: (XPCClientIdentity) -> Bool = Self.isAdmin
 
     func authorization(for mutation: XPCMutation, client: XPCClientIdentity) -> XPCMutationAuthorization {
-        if client.uid == 0 {
+        if client.uid == 0, client.kind == .commandLine {
             return .allowed
+        }
+
+        guard client.kind == .menuApp else {
+            return XPCMutationAuthorization(
+                allowed: false,
+                reason: "\(mutation.rawValue) requires the NTFS Access GUI; command-line mutations require root"
+            )
         }
 
         let consoleUser = consoleUserProvider()
@@ -432,40 +532,10 @@ struct MutatingXPCAuthorizer: XPCMutatingAuthorizing {
             return .allowed
         }
 
-        if isAdminProvider(client) {
-            return .allowed
-        }
-
         return XPCMutationAuthorization(
             allowed: false,
-            reason: "\(mutation.rawValue) requires root, the signed-in console user, or an admin user"
+            reason: "\(mutation.rawValue) requires the signed-in console user's NTFS Access GUI"
         )
-    }
-
-    private static func isAdmin(_ client: XPCClientIdentity) -> Bool {
-        guard let adminGroup = getgrnam("admin")?.pointee else {
-            return false
-        }
-
-        if client.gid == adminGroup.gr_gid {
-            return true
-        }
-
-        guard let passwd = getpwuid(client.uid)?.pointee,
-              let username = passwd.pw_name else {
-            return false
-        }
-        let usernameString = String(cString: username)
-
-        var memberPointer = adminGroup.gr_mem
-        while let member = memberPointer?.pointee {
-            if usernameString == String(cString: member) {
-                return true
-            }
-            memberPointer = memberPointer?.advanced(by: 1)
-        }
-
-        return false
     }
 }
 
@@ -513,7 +583,10 @@ public enum MountDaemonProcess {
             durabilityMode: settings.durabilityMode
         )
         let mountConfiguration = MountConfiguration(durabilityMode: settings.durabilityMode)
-        let mounter = try? NTFSMounter(configuration: mountConfiguration)
+        let mounter = try? NTFSMounter(
+            configuration: mountConfiguration,
+            durabilityModeProvider: { settingsStore.load().durabilityMode }
+        )
         let orchestrator = NTFSOrchestrator(
             scanner: DiskScanner(),
             probe: NTFSProbe(),
@@ -532,6 +605,13 @@ public enum MountDaemonProcess {
             orchestrator: orchestrator
         )
         let listener = NSXPCListener(machServiceName: XPCConstants.machServiceName)
+        do {
+            let requirement = try XPCClientCodeSigningRequirement.installedRequirement()
+            listener.setConnectionCodeSigningRequirement(requirement)
+        } catch {
+            Log.error("Cannot establish XPC client trust: \(error.localizedDescription)")
+            Darwin.exit(78)
+        }
         listener.delegate = service
         listener.resume()
 

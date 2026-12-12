@@ -3,6 +3,7 @@ import NTFSAccessShared
 
 public final class DaemonStateStore {
     private let queue = DispatchQueue(label: "com.ntfsaccess.mountd.state")
+    private let daemonInstanceIdentifier: String
 
     private var serviceState = ServiceStateDTO(
         health: .unavailable,
@@ -11,13 +12,20 @@ public final class DaemonStateStore {
         lastError: "service starting",
         updatedAt: Date(),
         notificationsEnabled: true,
-        durabilityModeRawValue: MountDurabilityMode.performance.sharedRawValue
+        durabilityModeRawValue: MountDurabilityMode.defaultMode.sharedRawValue
     )
 
     private var volumeStates: [String: VolumeStateDTO] = [:]
-    private var durabilityMode: MountDurabilityMode = .performance
+    private var sortedVolumeStates: [VolumeStateDTO] = []
+    private var durabilityMode: MountDurabilityMode = MountDurabilityMode.defaultMode
+    private var generation: Int64 = 0
 
-    public init(notificationsEnabled: Bool = true, durabilityMode: MountDurabilityMode = .performance) {
+    public init(
+        notificationsEnabled: Bool = true,
+        durabilityMode: MountDurabilityMode = MountDurabilityMode.defaultMode,
+        daemonInstanceIdentifier: String = UUID().uuidString
+    ) {
+        self.daemonInstanceIdentifier = daemonInstanceIdentifier
         self.durabilityMode = durabilityMode
         serviceState = ServiceStateDTO(
             health: .unavailable,
@@ -32,25 +40,27 @@ public final class DaemonStateStore {
 
     public func update(from result: ReconcileResult) {
         queue.sync {
+            let previousServiceState = serviceState
+            let previousVolumeStates = volumeStates
             let notificationsEnabled = serviceState.notificationsEnabled
             let currentOperation = serviceState.operation
             let currentOperationStartedAt = serviceState.operationStartedAt
             let currentOperationMessage = serviceState.operationMessage
-            serviceState = result.serviceState(
+            var nextServiceState = result.serviceState(
                 notificationsEnabled: notificationsEnabled,
                 durabilityMode: durabilityMode
             )
             if currentOperation != .idle {
-                serviceState = ServiceStateDTO(
-                    health: serviceState.health,
-                    managedVolumeCount: serviceState.managedVolumeCount,
-                    degradedVolumeCount: serviceState.degradedVolumeCount,
-                    lastError: serviceState.lastError,
-                    updatedAt: serviceState.updatedAt,
-                    notificationsEnabled: serviceState.notificationsEnabled,
-                    durabilityModeRawValue: serviceState.durabilityModeRawValue,
-                    warningCount: serviceState.warningCount,
-                    lastWarning: serviceState.lastWarning,
+                nextServiceState = ServiceStateDTO(
+                    health: nextServiceState.health,
+                    managedVolumeCount: nextServiceState.managedVolumeCount,
+                    degradedVolumeCount: nextServiceState.degradedVolumeCount,
+                    lastError: nextServiceState.lastError,
+                    updatedAt: nextServiceState.updatedAt,
+                    notificationsEnabled: nextServiceState.notificationsEnabled,
+                    durabilityModeRawValue: nextServiceState.durabilityModeRawValue,
+                    warningCount: nextServiceState.warningCount,
+                    lastWarning: nextServiceState.lastWarning,
                     operation: currentOperation,
                     operationStartedAt: currentOperationStartedAt,
                     operationMessage: currentOperationMessage
@@ -61,8 +71,60 @@ public final class DaemonStateStore {
             for volume in result.volumes {
                 map[volume.stableIdentity] = volume.toDTO()
             }
+
+            guard !(equivalentServiceState(previousServiceState, to: nextServiceState)
+                    && equivalentVolumeStates(previousVolumeStates, to: map)) else {
+                return
+            }
+
+            serviceState = nextServiceState
             volumeStates = map
+            sortedVolumeStates = map.values.sorted { $0.stableIdentity < $1.stableIdentity }
+            generation += 1
         }
+    }
+
+    private func equivalentServiceState(_ lhs: ServiceStateDTO, to rhs: ServiceStateDTO) -> Bool {
+        lhs.healthRawValue == rhs.healthRawValue
+            && lhs.managedVolumeCount == rhs.managedVolumeCount
+            && lhs.degradedVolumeCount == rhs.degradedVolumeCount
+            && lhs.lastError == rhs.lastError
+            && lhs.notificationsEnabled == rhs.notificationsEnabled
+            && lhs.durabilityModeRawValue == rhs.durabilityModeRawValue
+            && lhs.warningCount == rhs.warningCount
+            && lhs.lastWarning == rhs.lastWarning
+            && lhs.operationRawValue == rhs.operationRawValue
+            && lhs.operationStartedAt == rhs.operationStartedAt
+            && lhs.operationMessage == rhs.operationMessage
+    }
+
+    private func equivalentVolumeStates(
+        _ lhs: [String: VolumeStateDTO],
+        to rhs: [String: VolumeStateDTO]
+    ) -> Bool {
+        guard lhs.count == rhs.count else {
+            return false
+        }
+
+        for (identity, left) in lhs {
+            guard let right = rhs[identity],
+                  left.deviceIdentifier == right.deviceIdentifier,
+                  left.stableIdentity == right.stableIdentity,
+                  left.parentWholeDisk == right.parentWholeDisk,
+                  left.parentWholeDiskName == right.parentWholeDiskName,
+                  left.volumeName == right.volumeName,
+                  left.mountPoint == right.mountPoint,
+                  left.isExternal == right.isExternal,
+                  left.modeRawValue == right.modeRawValue,
+                  left.reason == right.reason,
+                  left.presentationStateRawValue == right.presentationStateRawValue,
+                  left.statusColorRawValue == right.statusColorRawValue,
+                  left.primaryActionRawValue == right.primaryActionRawValue,
+                  left.isActionable == right.isActionable else {
+                return false
+            }
+        }
+        return true
     }
 
     public func markError(_ message: String) {
@@ -81,6 +143,7 @@ public final class DaemonStateStore {
                 operationStartedAt: serviceState.operationStartedAt,
                 operationMessage: serviceState.operationMessage
             )
+            generation += 1
         }
     }
 
@@ -100,6 +163,7 @@ public final class DaemonStateStore {
                 operationStartedAt: serviceState.operationStartedAt,
                 operationMessage: serviceState.operationMessage
             )
+            generation += 1
         }
     }
 
@@ -120,6 +184,7 @@ public final class DaemonStateStore {
                 operationStartedAt: serviceState.operationStartedAt,
                 operationMessage: serviceState.operationMessage
             )
+            generation += 1
         }
     }
 
@@ -139,6 +204,7 @@ public final class DaemonStateStore {
                 operationStartedAt: Date(),
                 operationMessage: message
             )
+            generation += 1
         }
     }
 
@@ -158,6 +224,18 @@ public final class DaemonStateStore {
                 operationStartedAt: nil,
                 operationMessage: message
             )
+            generation += 1
+        }
+    }
+
+    public func currentDashboardState() -> DashboardStateDTO {
+        queue.sync {
+            DashboardStateDTO(
+                daemonInstanceIdentifier: daemonInstanceIdentifier,
+                generation: generation,
+                serviceState: serviceState,
+                volumeStates: sortedVolumeStates
+            )
         }
     }
 
@@ -166,6 +244,6 @@ public final class DaemonStateStore {
     }
 
     public func currentVolumeStates() -> [VolumeStateDTO] {
-        queue.sync { volumeStates.values.sorted { $0.stableIdentity < $1.stableIdentity } }
+        queue.sync { sortedVolumeStates }
     }
 }

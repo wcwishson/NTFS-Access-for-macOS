@@ -1,7 +1,25 @@
 #!/bin/bash
 set -euo pipefail
 
+PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+readonly PATH
+export PATH
+IFS=$' \t\n'
+umask 077
+unset BASH_ENV ENV CDPATH GLOBIGNORE
+
 bundle_dir="$(cd "$(dirname "$0")" && pwd)"
+metadata_dir=""
+metadata_error=""
+info_identifier=""
+info_node=""
+info_whole=""
+info_internal=""
+info_mounted=""
+info_mountpoint=""
+loaded_plist=""
+repair_descriptor_open="0"
+repair_descriptor_identity=""
 
 usage() {
   cat >&2 <<'EOF'
@@ -15,6 +33,53 @@ action_arg:
        -v (Verify volume)
        -f (Format volume)
 EOF
+}
+
+fail() {
+  echo "$1" >&2
+  exit "${2:-65}"
+}
+
+unsafe_test_mode_enabled() {
+  [[ "${NTFSACCESS_ENABLE_UNSAFE_TEST_SYSTEM_TOOLS:-0}" == "1" && "$EUID" -ne 0 ]]
+}
+
+system_tool() {
+  local absolute_path="$1"
+  local candidate="$absolute_path"
+
+  if unsafe_test_mode_enabled; then
+    local test_root="${NTFSACCESS_TEST_SYSTEM_TOOL_ROOT:-}"
+    [[ "$test_root" == /* && "$test_root" != *".."* ]] || return 1
+    candidate="${test_root%/}$absolute_path"
+    [[ -x "$candidate" && -f "$candidate" && ! -L "$candidate" ]] || return 1
+  else
+    [[ -x "$candidate" && -f "$candidate" && ! -L "$candidate" ]] || return 1
+  fi
+
+  printf '%s\n' "$candidate"
+}
+
+trusted_executable() {
+  local path="$1"
+  local current=""
+  local owner=""
+  local mode=""
+  [[ -x "$path" && ! -L "$path" && -f "$path" ]] || return 1
+  owner="$(/usr/bin/stat -f '%u' "$path" 2>/dev/null || true)"
+  mode="$(/usr/bin/stat -f '%Lp' "$path" 2>/dev/null || true)"
+  [[ "$owner" == "0" && "$mode" =~ ^[0-7]+$ ]] || return 1
+  (( (8#$mode & 0022) == 0 )) || return 1
+
+  current="$(/usr/bin/dirname "$path")"
+  while [[ -n "$current" && "$current" != "/" ]]; do
+    [[ ! -L "$current" && -d "$current" ]] || return 1
+    owner="$(/usr/bin/stat -f '%u' "$current" 2>/dev/null || true)"
+    mode="$(/usr/bin/stat -f '%Lp' "$current" 2>/dev/null || true)"
+    [[ "$owner" == "0" && "$mode" =~ ^[0-7]+$ ]] || return 1
+    (( (8#$mode & 0022) == 0 )) || return 1
+    current="$(/usr/bin/dirname "$current")"
+  done
 }
 
 resolve_tool() {
@@ -52,43 +117,400 @@ resolve_tool() {
   return 1
 }
 
-trusted_executable() {
-  local path="$1"
-  local current=""
-  local owner=""
-  local mode=""
-  [[ -x "$path" && ! -L "$path" && -f "$path" ]] || return 1
-  owner="$(/usr/bin/stat -f '%u' "$path" 2>/dev/null || true)"
-  mode="$(/usr/bin/stat -f '%Lp' "$path" 2>/dev/null || true)"
-  [[ "$owner" == "0" && "$mode" =~ ^[0-7]+$ ]] || return 1
-  (( (8#$mode & 0022) == 0 )) || return 1
-
-  current="$(/usr/bin/dirname "$path")"
-  while [[ -n "$current" && "$current" != "/" ]]; do
-    [[ ! -L "$current" && -d "$current" ]] || return 1
-    owner="$(/usr/bin/stat -f '%u' "$current" 2>/dev/null || true)"
-    mode="$(/usr/bin/stat -f '%Lp' "$current" 2>/dev/null || true)"
-    [[ "$owner" == "0" && "$mode" =~ ^[0-7]+$ ]] || return 1
-    (( (8#$mode & 0022) == 0 )) || return 1
-    current="$(/usr/bin/dirname "$current")"
-  done
+resolve_bundle_tool() {
+  local binary="$1"
+  local candidate="$bundle_dir/$binary"
+  if trusted_executable "$candidate"; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  if unsafe_test_mode_enabled && [[ -x "$candidate" && -f "$candidate" && ! -L "$candidate" ]]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  return 1
 }
 
-normalize_device() {
-  local value="$1"
-  if [[ "$value" == /dev/* ]]; then
-    printf '%s\n' "$value"
-  else
-    printf '/dev/%s\n' "$value"
+resolve_control_tool() {
+  local candidate=""
+  local resolved=""
+  local candidates=(
+    "/usr/local/bin/ntfsaccessctl"
+    "/Applications/NTFS Access.app/Contents/MacOS/ntfsaccessctl"
+  )
+
+  for candidate in "${candidates[@]}"; do
+    if unsafe_test_mode_enabled; then
+      if resolved="$(system_tool "$candidate")"; then
+        printf '%s\n' "$resolved"
+        return 0
+      fi
+    elif trusted_executable "$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+cleanup_metadata() {
+  if [[ -n "$metadata_dir" && -d "$metadata_dir" ]]; then
+    /bin/rm -rf "$metadata_dir"
+  fi
+  metadata_dir=""
+}
+
+close_repair_descriptor() {
+  if [[ "$repair_descriptor_open" == "1" ]]; then
+    exec 3>&- || true
+    repair_descriptor_open="0"
   fi
 }
 
-strip_device_prefix() {
+pin_repair_device() {
+  local target="$1"
+  local descriptor_identity=""
+  local path_identity=""
+
+  [[ ! -L "$target" && -b "$target" ]] || {
+    metadata_error="Refusing to repair a non-block target $target"
+    return 1
+  }
+  if ! exec 3<> "$target"; then
+    metadata_error="Unable to open repair target $target"
+    return 1
+  fi
+  repair_descriptor_open="1"
+
+  descriptor_identity="$(/usr/bin/stat -f '%d:%r:%HT' /dev/fd/3 2>/dev/null || true)"
+  path_identity="$(/usr/bin/stat -f '%d:%r:%HT' "$target" 2>/dev/null || true)"
+  if [[ -z "$descriptor_identity" || "$descriptor_identity" != "$path_identity" ]]; then
+    close_repair_descriptor
+    metadata_error="Repair target device identity changed while it was being opened"
+    return 1
+  fi
+  if [[ "$descriptor_identity" != *":Block Device" ]]; then
+    close_repair_descriptor
+    metadata_error="Refusing to repair a target that is not an open block device"
+    return 1
+  fi
+  repair_descriptor_identity="$descriptor_identity"
+}
+
+verify_pinned_repair_device() {
+  local target="$1"
+  local descriptor_identity=""
+  local path_identity=""
+
+  [[ "$repair_descriptor_open" == "1" && -n "$repair_descriptor_identity" ]] || {
+    metadata_error="Repair target descriptor is no longer open"
+    return 1
+  }
+  descriptor_identity="$(/usr/bin/stat -f '%d:%r:%HT' /dev/fd/3 2>/dev/null || true)"
+  path_identity="$(/usr/bin/stat -f '%d:%r:%HT' "$target" 2>/dev/null || true)"
+  if [[ "$descriptor_identity" != "$repair_descriptor_identity" || "$path_identity" != "$repair_descriptor_identity" ]]; then
+    metadata_error="Repair target device identity changed before ntfsfix execution"
+    return 1
+  fi
+  [[ "$descriptor_identity" == *":Block Device" ]] || {
+    metadata_error="Repair target is no longer an open block device"
+    return 1
+  }
+}
+
+terminate_from_signal() {
+  local status="$1"
+  trap - HUP INT TERM
+  exit "$status"
+}
+
+trap 'close_repair_descriptor; cleanup_metadata' EXIT
+trap 'terminate_from_signal 129' HUP
+trap 'terminate_from_signal 130' INT
+trap 'terminate_from_signal 143' TERM
+
+canonical_device_identifier() {
   local value="$1"
+  local allow_whole="$2"
   if [[ "$value" == /dev/* ]]; then
-    printf '%s\n' "${value#/dev/}"
+    value="${value#/dev/}"
+  fi
+  if [[ "$value" == rdisk* ]]; then
+    value="disk${value#rdisk}"
+  fi
+  if [[ "$allow_whole" == "true" ]]; then
+    [[ "$value" =~ ^disk[0-9]+(s[0-9]+)?$ ]] || return 1
   else
-    printf '%s\n' "$value"
+    [[ "$value" =~ ^disk[0-9]+s[0-9]+$ ]] || return 1
+  fi
+  printf '%s\n' "$value"
+}
+
+plist_value() {
+  /usr/bin/plutil -extract "$2" raw -o - "$1" 2>/dev/null
+}
+
+plist_required_value() {
+  local plist="$1"
+  local key="$2"
+  local value=""
+  if ! value="$(plist_value "$plist" "$key")" || [[ -z "$value" ]]; then
+    return 1
+  fi
+  printf '%s\n' "$value"
+}
+
+plist_optional_value() {
+  local plist="$1"
+  local key="$2"
+  plist_value "$plist" "$key" 2>/dev/null || true
+}
+
+required_boolean_alias() {
+  local plist="$1"
+  local description="$2"
+  local primary_key="$3"
+  local fallback_key="${4:-}"
+  local secondary_fallback_key="${5:-}"
+  local primary=""
+  local fallback=""
+  local secondary_fallback=""
+  local value=""
+
+  primary="$(plist_optional_value "$plist" "$primary_key")"
+  if [[ -n "$fallback_key" ]]; then
+    fallback="$(plist_optional_value "$plist" "$fallback_key")"
+  fi
+  if [[ -n "$secondary_fallback_key" ]]; then
+    secondary_fallback="$(plist_optional_value "$plist" "$secondary_fallback_key")"
+  fi
+  if [[ -n "$primary" && "$primary" != "true" && "$primary" != "false" ]]; then
+    metadata_error="Invalid disk metadata: $primary_key"
+    return 1
+  fi
+  if [[ -n "$fallback" && "$fallback" != "true" && "$fallback" != "false" ]]; then
+    metadata_error="Invalid disk metadata: $fallback_key"
+    return 1
+  fi
+  if [[ -n "$secondary_fallback" && "$secondary_fallback" != "true" && "$secondary_fallback" != "false" ]]; then
+    metadata_error="Invalid disk metadata: $secondary_fallback_key"
+    return 1
+  fi
+  if [[ -n "$primary" && -n "$fallback" && "$primary" != "$fallback" ]]; then
+    metadata_error="Conflicting disk metadata: $primary_key and $fallback_key"
+    return 1
+  fi
+  if [[ -n "$primary" && -n "$secondary_fallback" && "$primary" != "$secondary_fallback" ]]; then
+    metadata_error="Conflicting disk metadata: $primary_key and $secondary_fallback_key"
+    return 1
+  fi
+  if [[ -n "$fallback" && -n "$secondary_fallback" && "$fallback" != "$secondary_fallback" ]]; then
+    metadata_error="Conflicting disk metadata: $fallback_key and $secondary_fallback_key"
+    return 1
+  fi
+  value="${primary:-${fallback:-$secondary_fallback}}"
+  if [[ -z "$value" ]]; then
+    metadata_error="Missing disk metadata: $description"
+    return 1
+  fi
+  printf '%s\n' "$value"
+}
+
+load_mount_state() {
+  local plist="$1"
+  local declared=""
+  local derived="false"
+
+  declared="$(plist_optional_value "$plist" Mounted)"
+  info_mountpoint="$(plist_optional_value "$plist" MountPoint)"
+  if [[ -n "$declared" && "$declared" != "true" && "$declared" != "false" ]]; then
+    metadata_error="Invalid disk metadata: Mounted"
+    return 1
+  fi
+  if [[ -n "$info_mountpoint" ]]; then
+    derived="true"
+  fi
+  if [[ -n "$declared" && "$declared" != "$derived" ]]; then
+    metadata_error="Conflicting disk metadata: Mounted and MountPoint"
+    return 1
+  fi
+  info_mounted="${declared:-$derived}"
+}
+
+capture_disk_info() {
+  local target="$1"
+  local output="$2"
+  local diskutil=""
+  diskutil="$(system_tool /usr/sbin/diskutil)" || {
+    metadata_error="Trusted diskutil is unavailable"
+    return 1
+  }
+  "$diskutil" info -plist "$target" > "$output" 2>/dev/null || {
+    metadata_error="diskutil could not inspect $target"
+    return 1
+  }
+  [[ -s "$output" ]] || {
+    metadata_error="diskutil returned empty metadata for $target"
+    return 1
+  }
+  /usr/bin/plutil -lint "$output" >/dev/null 2>&1 || {
+    metadata_error="diskutil returned invalid metadata for $target"
+    return 1
+  }
+}
+
+load_disk_metadata() {
+  local target="$1"
+  local expected_identifier="$2"
+  local plist=""
+
+  if [[ -z "$metadata_dir" ]]; then
+    metadata_dir="$(/usr/bin/mktemp -d /private/tmp/ntfsaccess.util.XXXXXX)" || {
+      metadata_error="Unable to create private metadata directory"
+      return 1
+    }
+  fi
+  plist="$metadata_dir/info.$RANDOM.plist"
+  capture_disk_info "$target" "$plist" || return 1
+
+  if ! info_identifier="$(plist_required_value "$plist" DeviceIdentifier)"; then
+    metadata_error="Missing disk metadata: DeviceIdentifier"
+    return 1
+  fi
+  if ! info_node="$(plist_required_value "$plist" DeviceNode)"; then
+    metadata_error="Missing disk metadata: DeviceNode"
+    return 1
+  fi
+  if ! info_whole="$(required_boolean_alias "$plist" "whole-disk state" WholeDisk Whole)"; then
+    metadata_error="Missing, invalid, or conflicting whole-disk metadata"
+    return 1
+  fi
+  if ! info_internal="$(required_boolean_alias "$plist" "internal-media classification" Internal OSInternal OSInternalMedia)"; then
+    metadata_error="Missing, invalid, or conflicting internal-media metadata"
+    return 1
+  fi
+  if ! load_mount_state "$plist"; then
+    metadata_error="Missing, invalid, or conflicting mounted-state metadata"
+    return 1
+  fi
+
+  if [[ "$info_identifier" != "$expected_identifier" || "$info_node" != "/dev/$expected_identifier" ]]; then
+    metadata_error="Disk metadata does not match /dev/$expected_identifier"
+    return 1
+  fi
+
+  loaded_plist="$plist"
+}
+
+require_external_device() {
+  [[ "$info_internal" == "false" ]] || {
+    metadata_error="Refusing internal or unclassified target /dev/$1"
+    return 1
+  }
+}
+
+require_external_partition() {
+  require_external_device "$1" || return 1
+  [[ "$info_whole" == "false" ]] || {
+    metadata_error="Refusing whole-disk target /dev/$1"
+    return 1
+  }
+}
+
+require_writable_media() {
+  local plist="$1"
+  local writable=""
+  local read_only=""
+  writable="$(plist_optional_value "$plist" WritableMedia)"
+  read_only="$(plist_optional_value "$plist" MediaReadOnly)"
+
+  if [[ -n "$writable" && "$writable" != "true" && "$writable" != "false" ]]; then
+    metadata_error="Invalid disk metadata: WritableMedia"
+    return 1
+  fi
+  if [[ -n "$read_only" && "$read_only" != "true" && "$read_only" != "false" ]]; then
+    metadata_error="Invalid disk metadata: MediaReadOnly"
+    return 1
+  fi
+  if [[ -n "$writable" && -n "$read_only" && "$writable" == "$read_only" ]]; then
+    metadata_error="Conflicting disk metadata: WritableMedia and MediaReadOnly"
+    return 1
+  fi
+  if [[ "$writable" == "true" || "$read_only" == "false" ]]; then
+    return 0
+  fi
+  if [[ "$writable" == "false" || "$read_only" == "true" ]]; then
+    metadata_error="Refusing read-only media"
+  else
+    metadata_error="Missing disk metadata: writable-media state"
+  fi
+  return 1
+}
+
+require_ntfs_evidence() {
+  local plist="$1"
+  local identifier="$2"
+  local filesystem_type=""
+  local bundle_name=""
+  local apple_probe=""
+  filesystem_type="$(plist_optional_value "$plist" FilesystemType)"
+  bundle_name="$(plist_optional_value "$plist" TypeBundleName)"
+
+  if [[ -n "$filesystem_type" || -n "$bundle_name" ]]; then
+    case "$filesystem_type" in
+      ""|ntfs|ntfsaccess) ;;
+      *) metadata_error="Conflicting non-NTFS FilesystemType: $filesystem_type"; return 1 ;;
+    esac
+    case "$bundle_name" in
+      ""|ntfs|ntfsaccess) ;;
+      *) metadata_error="Conflicting non-NTFS TypeBundleName: $bundle_name"; return 1 ;;
+    esac
+    return 0
+  fi
+
+  apple_probe="$(resolve_tool ntfs.util || true)"
+  if [[ -n "$apple_probe" ]] && "$apple_probe" -p "$identifier" >/dev/null 2>&1; then
+    return 0
+  fi
+  metadata_error="No positive NTFS filesystem evidence for /dev/$identifier"
+  return 1
+}
+
+mount_root() {
+  if unsafe_test_mode_enabled && [[ -n "${NTFSACCESS_TEST_VOLUMES_ROOT:-}" ]]; then
+    [[ "${NTFSACCESS_TEST_VOLUMES_ROOT}" == /* && "${NTFSACCESS_TEST_VOLUMES_ROOT}" != *".."* ]] || return 1
+    printf '%s\n' "${NTFSACCESS_TEST_VOLUMES_ROOT%/}"
+  else
+    printf '%s\n' "/Volumes"
+  fi
+}
+
+require_direct_mountpoint() {
+  local path="$1"
+  local require_existing="$2"
+  local root=""
+  local leaf=""
+  root="$(mount_root)" || {
+    metadata_error="Invalid test mount root"
+    return 1
+  }
+  [[ "$path" == "$root/"* ]] || {
+    metadata_error="Mount point must be directly under $root"
+    return 1
+  }
+  leaf="${path#"$root/"}"
+  [[ -n "$leaf" && "$leaf" != "." && "$leaf" != ".." && "$leaf" != */* && "$leaf" != *$'\n'* && "$leaf" != *$'\r'* ]] || {
+    metadata_error="Mount point must be a single safe path component under $root"
+    return 1
+  }
+  [[ ! -L "$path" ]] || {
+    metadata_error="Refusing symlink mount point $path"
+    return 1
+  }
+  if [[ "$require_existing" == "true" && ! -d "$path" ]]; then
+    metadata_error="Mount point is not an existing directory: $path"
+    return 1
   fi
 }
 
@@ -99,49 +521,115 @@ fi
 
 action="$1"
 device_arg="$2"
-device="$(normalize_device "$device_arg")"
+allow_whole_device="false"
+case "$action" in
+  -p|-m|-u|-y|-q|-v) allow_whole_device="true" ;;
+esac
+identifier="$(canonical_device_identifier "$device_arg" "$allow_whole_device")" || fail "Invalid disk device identifier: $device_arg" 64
+device="/dev/$identifier"
 mountpoint="${3:-}"
 
 case "$action" in
   -p)
-    apple_probe="$(resolve_tool ntfs.util || true)"
-    if [[ -z "${apple_probe:-}" ]]; then
-      echo "Apple ntfs.util not found" >&2
-      exit 72
+    load_disk_metadata "$device" "$identifier" || {
+      echo "NTFS Access declined probe: $metadata_error" >&2
+      exit 1
+    }
+    require_external_device "$identifier" || {
+      echo "NTFS Access declined probe: $metadata_error" >&2
+      exit 1
+    }
+    probe_tool="$(resolve_tool ntfs-3g.probe || true)"
+    if [[ -n "$probe_tool" ]] && "$probe_tool" --readonly "$device" >/dev/null 2>&1; then
+      volume_name="$(plist_optional_value "$loaded_plist" VolumeName)"
+      cleanup_metadata
+      if [[ -n "$volume_name" ]]; then
+        printf '%s\n' "$volume_name"
+      fi
+      exit 0
     fi
-    shift 2
-    probe_device="$(strip_device_prefix "$device_arg")"
-    exec "$apple_probe" -p "$probe_device" "$@"
+    apple_probe="$(resolve_tool ntfs.util || true)"
+    apple_probe_args=("-p" "$identifier")
+    if [[ "$#" -gt 2 ]]; then
+      apple_probe_args+=("${@:3}")
+    fi
+    if [[ -n "$apple_probe" ]] && "$apple_probe" "${apple_probe_args[@]}" >/dev/null 2>&1; then
+      cleanup_metadata
+      exit 0
+    fi
+    cleanup_metadata
+    echo "NTFS Access declined probe: no NTFS filesystem evidence for /dev/$identifier" >&2
+    exit 1
     ;;
   -m)
+    [[ -n "$mountpoint" ]] || fail "Mount requires a mount point" 64
+    require_direct_mountpoint "$mountpoint" true || fail "$metadata_error"
+    load_disk_metadata "$device" "$identifier" || fail "$metadata_error"
+    plist="$loaded_plist"
+    require_external_device "$identifier" || fail "$metadata_error"
+    require_writable_media "$plist" || fail "$metadata_error"
+    [[ "$info_mounted" == "false" && -z "$info_mountpoint" ]] || fail "Refusing already-mounted target $device"
+    require_ntfs_evidence "$plist" "$identifier" || fail "$metadata_error"
+    mount_helper="$(resolve_bundle_tool mount_ntfsaccess)" || fail "Trusted mount_ntfsaccess helper not found" 72
     shift 2
-    exec "$bundle_dir/mount_ntfsaccess" "$device" "$@"
+    cleanup_metadata
+    exec "$mount_helper" "$device" "$@"
     ;;
   -u)
-    if [[ -z "$mountpoint" ]]; then
-      echo "Unmount requires a mount point" >&2
-      exit 64
-    fi
-    exec /sbin/umount "$mountpoint"
+    [[ -n "$mountpoint" ]] || fail "Unmount requires a mount point" 64
+    require_direct_mountpoint "$mountpoint" true || fail "$metadata_error"
+    load_disk_metadata "$device" "$identifier" || fail "$metadata_error"
+    device_plist="$loaded_plist"
+    require_external_device "$identifier" || fail "$metadata_error"
+    require_ntfs_evidence "$device_plist" "$identifier" || fail "$metadata_error"
+    [[ "$info_mounted" == "true" && "$info_mountpoint" == "$mountpoint" ]] || fail "Device metadata does not bind $device to $mountpoint"
+    load_disk_metadata "$mountpoint" "$identifier" || fail "$metadata_error"
+    mount_plist="$loaded_plist"
+    [[ "$info_mounted" == "true" && "$info_mountpoint" == "$mountpoint" ]] || fail "Mount metadata does not bind $mountpoint to $device"
+    control_tool="$(resolve_control_tool)" || fail "Trusted descriptor-bound unmount helper is unavailable; refusing pathname-only unmount" 72
+    cleanup_metadata
+    exec "$control_tool" eject-volume --device "$identifier"
     ;;
   -y)
+    load_disk_metadata "$device" "$identifier" || fail "$metadata_error"
+    plist="$loaded_plist"
+    require_external_device "$identifier" || fail "$metadata_error"
+    require_writable_media "$plist" || fail "$metadata_error"
+    [[ "$info_mounted" == "false" && -z "$info_mountpoint" ]] || fail "Refusing to repair mounted target $device"
+    require_ntfs_evidence "$plist" "$identifier" || fail "$metadata_error"
+    pin_repair_device "$device" || fail "$metadata_error"
+    load_disk_metadata "$device" "$identifier" || fail "$metadata_error"
+    plist="$loaded_plist"
+    require_external_device "$identifier" || fail "$metadata_error"
+    require_writable_media "$plist" || fail "$metadata_error"
+    [[ "$info_mounted" == "false" && -z "$info_mountpoint" ]] || fail "Refusing to repair mounted target $device"
+    require_ntfs_evidence "$plist" "$identifier" || fail "$metadata_error"
     ntfsfix="$(resolve_tool ntfsfix || true)"
-    if [[ -z "${ntfsfix:-}" ]]; then
-      echo "ntfsfix not found" >&2
-      exit 72
-    fi
-    exec "$ntfsfix" "$device"
+    [[ -n "$ntfsfix" ]] || fail "ntfsfix not found" 72
+    cleanup_metadata
+    verify_pinned_repair_device "$device" || fail "$metadata_error"
+    exec "$ntfsfix" "/dev/fd/3"
     ;;
   -q|-v)
+    load_disk_metadata "$device" "$identifier" || fail "$metadata_error"
+    plist="$loaded_plist"
+    require_external_device "$identifier" || fail "$metadata_error"
+    [[ "$info_mounted" == "false" && -z "$info_mountpoint" ]] || fail "Refusing to verify mounted target $device"
+    require_ntfs_evidence "$plist" "$identifier" || fail "$metadata_error"
     ntfsfix="$(resolve_tool ntfsfix || true)"
-    if [[ -z "${ntfsfix:-}" ]]; then
-      echo "ntfsfix not found" >&2
-      exit 72
-    fi
+    [[ -n "$ntfsfix" ]] || fail "ntfsfix not found" 72
+    cleanup_metadata
     exec "$ntfsfix" -n "$device"
     ;;
   -f)
-    exec "$bundle_dir/newfs_ntfsaccess" "$device"
+    load_disk_metadata "$device" "$identifier" || fail "$metadata_error"
+    plist="$loaded_plist"
+    require_external_partition "$identifier" || fail "$metadata_error"
+    require_writable_media "$plist" || fail "$metadata_error"
+    [[ "$info_mounted" == "false" && -z "$info_mountpoint" ]] || fail "Refusing to format mounted target $device"
+    formatter="$(resolve_bundle_tool newfs_ntfsaccess)" || fail "Trusted newfs_ntfsaccess helper not found" 72
+    cleanup_metadata
+    exec "$formatter" "$device"
     ;;
   *)
     usage

@@ -18,8 +18,7 @@ struct NewFSNTFSAccessMain {
     private static let usage = """
     usage: newfs_ntfsaccess [-v <volume name>] <device>
 
-    Safety: device must be an external, writable partition such as /dev/disk13s2.
-    Developer override for tests/rescue only: NTFSACCESS_ALLOW_UNSAFE_NEWFS_TARGET=1
+    Safety: device must be an unmounted, external, writable partition such as /dev/disk13s2.
     """
 
     private struct ParsedArguments {
@@ -66,8 +65,7 @@ struct NewFSNTFSAccessMain {
         init(label: String?, deviceArgument: String) throws {
             self.label = label?.trimmingCharacters(in: .whitespacesAndNewlines)
             self.geometry = try DevicePathResolver.diskGeometry(for: deviceArgument)
-            let allowUnsafeTarget = ProcessInfo.processInfo.environment["NTFSACCESS_ALLOW_UNSAFE_NEWFS_TARGET"] == "1"
-            try DevicePathResolver.validateSafeFormatTarget(geometry, allowUnsafeTarget: allowUnsafeTarget)
+            try DevicePathResolver.validateSafeFormatTarget(geometry)
         }
 
         func run() throws {
@@ -75,29 +73,41 @@ struct NewFSNTFSAccessMain {
                 throw AppError(message: "mkntfs backend not found")
             }
 
+            let target = try DevicePathResolver.openStableFormatTarget(for: geometry)
+            let currentGeometry = try DevicePathResolver.diskGeometry(for: geometry.blockDevicePath)
+            try DevicePathResolver.validateSafeFormatTarget(currentGeometry)
+            guard geometry.hasSameFormatTarget(as: currentGeometry) else {
+                throw AppError(
+                    message: "Refusing to format because the target device identity or geometry changed before execution."
+                )
+            }
+            try target.verifyMatches(currentGeometry)
+
             var arguments = [
-                "-F",
                 "-Q",
-                "-s", "\(geometry.sectorSize)"
+                "-s", "\(currentGeometry.sectorSize)"
             ]
-            if let partitionStartSector = geometry.partitionStartSector {
+            if let partitionStartSector = currentGeometry.partitionStartSector {
                 arguments += ["-p", "\(partitionStartSector)"]
             }
             if let label, !label.isEmpty {
                 arguments += ["-L", label]
             }
-            arguments.append(geometry.blockDevicePath)
-            arguments.append("\(geometry.totalSectors)")
+            arguments.append(target.inheritedPath)
+            arguments.append("\(currentGeometry.totalSectors)")
 
-            _ = try Shell.runChecked(mkntfs, arguments, timeout: 180)
-
-            if let label,
-               !label.isEmpty,
-               let ntfslabel = DependencyChecker.resolveNTFSLabelPath() {
-                _ = try? Shell.run(ntfslabel, [geometry.blockDevicePath, label], timeout: 20)
-            }
-
-            print("Created NTFS file system on \(geometry.blockDevicePath)")
+            _ = try Shell.runChecked(
+                mkntfs,
+                arguments,
+                timeout: 180,
+                inheritedFileDescriptors: [
+                    ShellInheritedFileDescriptor(
+                        source: target.fileDescriptor,
+                        destination: target.inheritedDescriptor
+                    )
+                ]
+            )
+            print("Created NTFS file system on \(currentGeometry.blockDevicePath)")
         }
     }
 }

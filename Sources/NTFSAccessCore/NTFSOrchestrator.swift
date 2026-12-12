@@ -3,6 +3,32 @@ import Foundation
 import NTFSAccessShared
 
 public final class NTFSOrchestrator {
+    private enum WritableMountAttempt {
+        case mounted(userWriteProbePassed: Bool)
+        case safetyFailure(ProbeResult)
+        case mountFailure(Error)
+    }
+
+    private enum RegisteredWritableMountVerification {
+        case passed
+        case mountedButUserWriteProbeFailed
+        case unusable
+    }
+
+    private enum NativeReadOnlyTakeoverDecision {
+        case attempt(
+            preflightProbeResult: ProbeResult?,
+            rawDeviceReadable: Bool?
+        )
+        case wait
+    }
+
+    private struct NativeReadOnlyProbeCacheEntry {
+        let identity: String
+        let result: ProbeResult
+        let checkedAt: Date
+    }
+
     private let scanner: DiskScanning
     private let probe: WriteSafetyProbing
     private let mounter: VolumeMounting?
@@ -10,22 +36,39 @@ public final class NTFSOrchestrator {
     private let mountConfiguration: MountConfiguration
     private let dependencyCheck: () -> DependencyReport
     private let mountPathExists: (String) -> Bool
+    private let usesDefaultMountPathExistsProbe: Bool
     private let managedMountPointIsActive: (String) -> Bool
+    private let usesDefaultManagedMountPointIsActiveProbe: Bool
     private let mountPointWriteProbe: (String, ConsoleUser) -> Result<Void, Error>
     private let now: () -> Date
     private let nativeReadOnlyTakeoverRetryInterval: TimeInterval
     private let rawAccessReadinessCheckInterval: TimeInterval
+    private let writeProbeRevalidationInterval: TimeInterval
+    private let nativeReadOnlyProbeCacheTTL: TimeInterval
+    private let dependencyReportCacheTTL: TimeInterval
+    private let registeredMountFailureCooldown: TimeInterval
+    private let ejectConfirmationAttempts: Int
+    private let ejectConfirmationPollInterval: TimeInterval
+    private let sleep: (TimeInterval) -> Void
 
     private var knownStates: [String: ManagedVolumeState] = [:]
-    private var knownDeviceIdentifiersByStableIdentity: [String: String] = [:]
+    private var knownVolumesByStableIdentity: [String: DiskVolume] = [:]
+    private var verifiedMountFingerprints: [String: MountedFilesystemFingerprint] = [:]
     private var failureCount: [String: Int] = [:]
     private var nextRetryAt: [String: Date] = [:]
     private var nativeReadOnlyFallback: Set<String> = []
     private var nextNativeReadOnlyTakeoverAttemptAt: [String: Date] = [:]
     private var nextRawAccessReadinessCheckAt: [String: Date] = [:]
+    private var nextRegisteredMountAttemptAt: [String: Date] = [:]
     private var confirmedWritableNTFSAccessDevices: Set<String> = []
     private var transientManagedMountProbeFailures: Set<String> = []
     private var userEjectedStableIdentities: Set<String> = []
+    private var lastSuccessfulWriteProbeAt: [String: Date] = [:]
+    private var nativeReadOnlyProbeCache: [String: NativeReadOnlyProbeCacheEntry] = [:]
+    private var cachedDependencyReport: DependencyReport?
+    private var cachedDependencyReportAt: Date?
+    private var mutationDependencyReport: DependencyReport?
+    private var mountObservationCache: [MountObservationKey: MountObservation] = [:]
 
     public init(
         scanner: DiskScanning = DiskScanner(),
@@ -35,11 +78,18 @@ public final class NTFSOrchestrator {
         configuration: DaemonConfiguration = DaemonConfiguration(),
         mountConfiguration: MountConfiguration = MountConfiguration(),
         dependencyCheck: @escaping () -> DependencyReport = { DependencyChecker.run(requireRoot: true) },
-        mountPathExists: @escaping (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
+        mountPathExists: ((String) -> Bool)? = nil,
         managedMountPointIsActive: ((String) -> Bool)? = nil,
         now: @escaping () -> Date = Date.init,
         nativeReadOnlyTakeoverRetryInterval: TimeInterval = 300,
-        rawAccessReadinessCheckInterval: TimeInterval = 15
+        rawAccessReadinessCheckInterval: TimeInterval = 15,
+        writeProbeRevalidationInterval: TimeInterval = 60,
+        nativeReadOnlyProbeCacheTTL: TimeInterval = 60,
+        dependencyReportCacheTTL: TimeInterval = 60,
+        registeredMountFailureCooldown: TimeInterval = 600,
+        ejectConfirmationTimeout: TimeInterval = 3,
+        ejectConfirmationPollInterval: TimeInterval = 0.25,
+        sleep: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
     ) {
         self.scanner = scanner
         self.probe = probe
@@ -47,39 +97,64 @@ public final class NTFSOrchestrator {
         self.configuration = configuration
         self.mountConfiguration = mountConfiguration
         self.dependencyCheck = dependencyCheck
-        self.mountPathExists = mountPathExists
+        self.usesDefaultMountPathExistsProbe = mountPathExists == nil
+        self.mountPathExists = mountPathExists ?? { FileManager.default.fileExists(atPath: $0) }
+        self.usesDefaultManagedMountPointIsActiveProbe = managedMountPointIsActive == nil
         self.managedMountPointIsActive = managedMountPointIsActive ?? NTFSOrchestrator.defaultManagedMountPointIsActive
         self.mountPointWriteProbe = mountPointWriteProbe ?? NTFSOrchestrator.defaultMountPointWriteProbe
         self.now = now
         self.nativeReadOnlyTakeoverRetryInterval = max(0, nativeReadOnlyTakeoverRetryInterval)
         self.rawAccessReadinessCheckInterval = max(0, rawAccessReadinessCheckInterval)
+        self.writeProbeRevalidationInterval = max(0, writeProbeRevalidationInterval)
+        self.nativeReadOnlyProbeCacheTTL = max(0, nativeReadOnlyProbeCacheTTL)
+        self.dependencyReportCacheTTL = max(0, dependencyReportCacheTTL)
+        self.registeredMountFailureCooldown = max(0, registeredMountFailureCooldown)
+        self.ejectConfirmationPollInterval = max(0, ejectConfirmationPollInterval)
+        self.ejectConfirmationAttempts = self.ejectConfirmationPollInterval > 0
+            ? max(1, Int(ceil(max(0, ejectConfirmationTimeout) / self.ejectConfirmationPollInterval)) + 1)
+            : 1
+        self.sleep = sleep
+    }
+
+    private func knownResult(_ health: ServiceHealth, _ message: String) -> ReconcileResult {
+        ReconcileResult(
+            volumes: knownStates.values.sorted { $0.deviceIdentifier < $1.deviceIdentifier },
+            health: health, lastError: message, managedVolumeCount: knownStates.count,
+            degradedVolumeCount: knownStates.values.lazy.filter { $0.mode == .readOnly }.count
+        )
+    }
+
+    private func beginReconciliation() -> ReconcileResult? {
+        invalidateMountObservationCache()
+        let report = Shell.runtimeMetrics.measureStage(identifier: "dependency_report") {
+            currentDependencyReport()
+        }
+        guard report.ntfs3gPath != nil, report.macFUSEHelperPath != nil, report.mountReady, mounter != nil else {
+            return knownResult(.unavailable, report.mountIssues.joined(separator: "; "))
+        }
+        return nil
+    }
+
+    private func knownState(for identity: String) -> ManagedVolumeState? {
+        knownStates[identity] ?? knownStates.values.first { $0.deviceIdentifier == identity }
     }
 
     public func reconcile() -> ReconcileResult {
-        let dependencyReport = dependencyCheck()
-        if dependencyReport.ntfs3gPath == nil || dependencyReport.macFUSEHelperPath == nil || !dependencyReport.mountReady || mounter == nil {
-            let message = dependencyReport.mountIssues.joined(separator: "; ")
-            return ReconcileResult(
-                volumes: knownStates.values.sorted { $0.deviceIdentifier < $1.deviceIdentifier },
-                health: .unavailable,
-                lastError: message,
-                managedVolumeCount: knownStates.count,
-                degradedVolumeCount: knownStates.values.filter { $0.mode == .readOnly }.count
-            )
-        }
+        if let unavailable = beginReconciliation() { return unavailable }
 
         do {
-            let volumes = try scanner.listNTFSVolumes(externalOnly: configuration.manageExternalOnly)
-            return reconcile(volumes: volumes)
-        } catch {
-            if isDiskArbitrationTimeout(error),
-               let recoveredResult = recoverCollapsedKnownManagedMountsAfterScanFailure(error, allowLastKnownState: true) {
-                return recoveredResult
+            let volumes = try Shell.runtimeMetrics.measureStage(identifier: "disk_scanner.list_ntfs_volumes") {
+                try scanner.listNTFSVolumes(externalOnly: configuration.manageExternalOnly)
             }
+            // Only a full inventory can assign distinct identities to clones.
+            // Direct refreshes keep the identity verified against the known volume.
+            return reconcile(volumes: volumesWithDisambiguatedDuplicateIdentities(volumes))
+        } catch {
+            invalidateDependencyReportCache()
             if let recoveredResult = recoverKnownVolumesAfterScanFailure(error) {
                 return recoveredResult
             }
-            if let recoveredResult = recoverCollapsedKnownManagedMountsAfterScanFailure(error, allowLastKnownState: false) {
+            if let recoveredResult = recoverCollapsedKnownManagedMountsAfterScanFailure(error) {
                 return recoveredResult
             }
             if let retainedResult = retainHealthyKnownVolumesAfterTransientScanFailure(error) {
@@ -87,165 +162,130 @@ public final class NTFSOrchestrator {
             }
             let message = "Scan failed: \(error.localizedDescription)"
             Log.error(message)
-            return ReconcileResult(
-                volumes: knownStates.values.sorted { $0.deviceIdentifier < $1.deviceIdentifier },
-                health: .error,
-                lastError: message,
-                managedVolumeCount: knownStates.count,
-                degradedVolumeCount: knownStates.values.filter { $0.mode == .readOnly }.count
-            )
+            return knownResult(.error, message)
         }
     }
 
     public func reconcileKnownVolume(stableIdentity: String) -> ReconcileResult {
-        let dependencyReport = dependencyCheck()
-        if dependencyReport.ntfs3gPath == nil || dependencyReport.macFUSEHelperPath == nil || !dependencyReport.mountReady || mounter == nil {
-            let message = dependencyReport.mountIssues.joined(separator: "; ")
-            return ReconcileResult(
-                volumes: knownStates.values.sorted { $0.deviceIdentifier < $1.deviceIdentifier },
-                health: .unavailable,
-                lastError: message,
-                managedVolumeCount: knownStates.count,
-                degradedVolumeCount: knownStates.values.filter { $0.mode == .readOnly }.count
-            )
-        }
+        if let unavailable = beginReconciliation() { return unavailable }
 
-        guard let current = knownStates[stableIdentity] ?? knownStates.values.first(where: { $0.deviceIdentifier == stableIdentity }) else {
+        guard let current = knownState(for: stableIdentity) else {
             return reconcile()
         }
-        let previousStates = knownStates
-
         do {
-            let refreshed = try scanner.info(for: current.deviceIdentifier)
-                .mergingPhysicalDriveMetadata(
-                    parentWholeDisk: current.parentWholeDisk,
-                    parentWholeDiskName: current.parentWholeDiskName
-                )
-            if refreshed.stableIdentity != current.stableIdentity || !refreshed.isNTFS {
-                var mergedStates = previousStates
-                mergedStates.removeValue(forKey: current.stableIdentity)
-                knownStates = mergedStates
-                refreshKnownDeviceIdentifiers()
-                pruneTracking(toActiveStableIdentities: Set(mergedStates.keys))
-                return reconcileResult(from: mergedStates, lastError: "")
+            let authoritativeRefreshed = try Shell.runtimeMetrics.measureStage(identifier: "disk_scanner.info") {
+                try scanner.info(for: current.deviceIdentifier)
             }
-
-            let refreshedResult = reconcile(
-                volumes: [refreshed],
-                excludedRetainedStableIdentities: []
+            guard let expectedVolume = knownVolumesByStableIdentity[current.stableIdentity] else {
+                return reconcile()
+            }
+            var siblings = knownStates
+            siblings.removeValue(forKey: current.stableIdentity)
+            guard expectedVolume.matchesDurableIdentity(of: authoritativeRefreshed), authoritativeRefreshed.isNTFS else {
+                return reconcile(volumes: [], retaining: siblings)
+            }
+            let refreshed = authoritativeRefreshed
+                .mergingVerifiedDisplayMetadata(from: expectedVolume)
+            return reconcile(
+                volumes: [refreshed.copyWithStableIdentity(current.stableIdentity)],
+                retaining: siblings
             )
-            guard previousStates.count > 1 else {
-                return refreshedResult
-            }
-
-            var mergedStates = previousStates
-            for state in refreshedResult.volumes {
-                mergedStates[state.stableIdentity] = state
-            }
-            knownStates = mergedStates
-            refreshKnownDeviceIdentifiers()
-            pruneTracking(toActiveStableIdentities: Set(mergedStates.keys))
-            return reconcileResult(from: mergedStates, lastError: refreshedResult.lastError)
         } catch {
-            return ReconcileResult(
-                volumes: knownStates.values.sorted { $0.deviceIdentifier < $1.deviceIdentifier },
-                health: .error,
-                lastError: "Targeted scan failed for \(current.deviceIdentifier): \(error.localizedDescription)",
-                managedVolumeCount: knownStates.count,
-                degradedVolumeCount: knownStates.values.filter { $0.mode == .readOnly }.count
-            )
+            return knownResult(.error, "Targeted scan failed for \(current.deviceIdentifier): \(error.localizedDescription)")
         }
     }
 
     public func resetRetryState() {
+        mounter?.resetMountFailureCircuit()
+        scanner.invalidateInventoryCache()
+        invalidateDependencyReportCache()
+        invalidateMountObservationCache()
         failureCount.removeAll()
         nextRetryAt.removeAll()
         nativeReadOnlyFallback.removeAll()
         nextNativeReadOnlyTakeoverAttemptAt.removeAll()
         nextRawAccessReadinessCheckAt.removeAll()
+        nextRegisteredMountAttemptAt.removeAll()
         transientManagedMountProbeFailures.removeAll()
         userEjectedStableIdentities.removeAll()
+        lastSuccessfulWriteProbeAt.removeAll()
+        nativeReadOnlyProbeCache.removeAll()
+        verifiedMountFingerprints.removeAll()
     }
 
     public func resetRetryState(for stableIdentity: String) {
-        let resolvedIdentity = knownStates[stableIdentity]?.stableIdentity
-            ?? knownStates.values.first(where: { $0.deviceIdentifier == stableIdentity })?.stableIdentity
-            ?? stableIdentity
+        mounter?.resetMountFailureCircuit()
+        scanner.invalidateInventoryCache()
+        invalidateDependencyReportCache()
+        invalidateMountObservationCache()
+        clearTracking(for: knownState(for: stableIdentity)?.stableIdentity ?? stableIdentity)
+    }
 
-        clearBackoff(resolvedIdentity)
-        clearNativeReadOnlyFallback(resolvedIdentity)
-        confirmedWritableNTFSAccessDevices.remove(resolvedIdentity)
-        transientManagedMountProbeFailures.remove(resolvedIdentity)
-        userEjectedStableIdentities.remove(resolvedIdentity)
+    private func clearTracking(for id: String) {
+        clearBackoff(id)
+        clearNativeReadOnlyFallback(id)
+        clearRegisteredMountRetry(for: id)
+        confirmedWritableNTFSAccessDevices.remove(id)
+        transientManagedMountProbeFailures.remove(id)
+        userEjectedStableIdentities.remove(id)
+        clearDurabilityEvidence(id)
+        verifiedMountFingerprints.removeValue(forKey: id)
+    }
+
+    public func invalidateWriteProbeCache() {
+        scanner.invalidateInventoryCache()
+        lastSuccessfulWriteProbeAt.removeAll()
+        nativeReadOnlyProbeCache.removeAll()
+        nextRegisteredMountAttemptAt.removeAll()
+        invalidateDependencyReportCache()
+        invalidateMountObservationCache()
     }
 
     public func ejectVolume(stableIdentity: String) -> ReconcileResult {
         guard let mounter else {
-            return ReconcileResult(
-                volumes: knownStates.values.sorted { $0.deviceIdentifier < $1.deviceIdentifier },
-                health: .unavailable,
-                lastError: "mounter unavailable",
-                managedVolumeCount: knownStates.count,
-                degradedVolumeCount: knownStates.values.filter { $0.mode == .readOnly }.count
-            )
+            return knownResult(.unavailable, "mounter unavailable")
         }
-        guard let current = knownStates[stableIdentity] ?? knownStates.values.first(where: { $0.deviceIdentifier == stableIdentity }) else {
-            return ReconcileResult(
-                volumes: knownStates.values.sorted { $0.deviceIdentifier < $1.deviceIdentifier },
-                health: .error,
-                lastError: "Volume \(stableIdentity) is not known. Rescan first.",
-                managedVolumeCount: knownStates.count,
-                degradedVolumeCount: knownStates.values.filter { $0.mode == .readOnly }.count
-            )
+        guard let current = knownState(for: stableIdentity) else {
+            return knownResult(.error, "Volume \(stableIdentity) is not known. Rescan first.")
         }
 
         do {
-            if !current.mountPoint.isEmpty {
-                try mounter.unmount(deviceIdentifier: current.deviceIdentifier, mountPoint: current.mountPoint, force: false)
-            } else {
-                try mounter.unmount(deviceIdentifier: current.deviceIdentifier, mountPoint: nil, force: false)
+            let authoritativeRefreshed = try scanner.info(for: current.deviceIdentifier)
+            guard let expected = knownVolumesByStableIdentity[current.stableIdentity],
+                  expected.matchesDurableIdentity(of: authoritativeRefreshed),
+                  authoritativeRefreshed.isNTFS,
+                  volume(authoritativeRefreshed, matchesStableIdentity: current.stableIdentity) else {
+                throw AppError(message: "Volume identity changed at \(current.deviceIdentifier); refusing to eject a different device")
             }
+            let refreshed = authoritativeRefreshed
+                .mergingVerifiedDisplayMetadata(from: expected)
+
+            if refreshed.isMounted {
+                invalidateMountObservationCache()
+                try mounter.unmount(volume: refreshed, force: false)
+                invalidateMountObservationCache()
+            } else {
+                try mounter.waitForWorkerExit(volume: expected)
+            }
+
+            try confirmUnmounted(
+                expected: expected,
+                stableIdentity: current.stableIdentity,
+                volumeName: current.volumeName
+            )
         } catch {
             let message = "Eject failed for \(current.volumeName): \(error.localizedDescription)"
-            var states = knownStates
-            states[current.stableIdentity] = ManagedVolumeState(
-                deviceIdentifier: current.deviceIdentifier,
-                stableIdentity: current.stableIdentity,
-                parentWholeDisk: current.parentWholeDisk,
-                parentWholeDiskName: current.parentWholeDiskName,
-                volumeName: current.volumeName,
-                mountPoint: current.mountPoint,
-                isExternal: current.isExternal,
-                mode: current.mode,
-                reason: message,
-                lastTransitionAt: Date()
-            )
-            knownStates = states
-            return reconcileResult(from: states, lastError: message)
+            knownStates[current.stableIdentity] = current.transition(mode: current.mode, reason: message)
+            return reconcileResult(from: knownStates, lastError: message)
         }
 
+        clearTracking(for: current.stableIdentity)
         userEjectedStableIdentities.insert(current.stableIdentity)
-        clearBackoff(current.stableIdentity)
-        clearNativeReadOnlyFallback(current.stableIdentity)
-        confirmedWritableNTFSAccessDevices.remove(current.stableIdentity)
-        transientManagedMountProbeFailures.remove(current.stableIdentity)
-
-        var states = knownStates
-        states[current.stableIdentity] = ManagedVolumeState(
-            deviceIdentifier: current.deviceIdentifier,
-            stableIdentity: current.stableIdentity,
-            parentWholeDisk: current.parentWholeDisk,
-            parentWholeDiskName: current.parentWholeDiskName,
-            volumeName: current.volumeName,
-            mountPoint: "",
-            isExternal: current.isExternal,
-            mode: .unmounted,
-            reason: "User ejected this NTFS partition. Click Fix to mount it again.",
-            lastTransitionAt: Date()
+        knownStates[current.stableIdentity] = current.transition(
+            mountPoint: "", mode: .unmounted,
+            reason: "User unmounted this NTFS partition. Click Fix to mount it again."
         )
-        knownStates = states
-        refreshKnownDeviceIdentifiers()
-        return reconcileResult(from: states, lastError: "")
+        return reconcileResult(from: knownStates, lastError: "")
     }
 
     private func retainHealthyKnownVolumesAfterTransientScanFailure(_ scanError: Error) -> ReconcileResult? {
@@ -267,9 +307,11 @@ public final class NTFSOrchestrator {
                 degradedVolumeCount: collapsedStates.values.filter { $0.mode == .readOnly }.count
             )
         }
-        if collapsedStates.values.contains(where: { $0.mode == .readWrite && !$0.reason.isEmpty }) {
+        if collapsedStates.values.contains(where: {
+            ($0.mode == .readWrite && !$0.reason.isEmpty)
+                || ($0.mode == .readOnly && $0.reason.localizedCaseInsensitiveContains("fingerprint"))
+        }) {
             knownStates = collapsedStates
-            refreshKnownDeviceIdentifiers()
             return reconcileResult(from: collapsedStates, lastError: "")
         }
 
@@ -304,18 +346,7 @@ public final class NTFSOrchestrator {
                     updatedStates[state.stableIdentity] = retainedState
                     continue
                 }
-                updatedStates[state.stableIdentity] = ManagedVolumeState(
-                    deviceIdentifier: state.deviceIdentifier,
-                    stableIdentity: state.stableIdentity,
-                    parentWholeDisk: state.parentWholeDisk,
-                    parentWholeDiskName: state.parentWholeDiskName,
-                    volumeName: state.volumeName,
-                    mountPoint: state.mountPoint,
-                    isExternal: state.isExternal,
-                    mode: .unmounted,
-                    reason: reason,
-                    lastTransitionAt: Date()
-                )
+                updatedStates[state.stableIdentity] = state.transition(mode: .unmounted, reason: reason)
             }
         }
 
@@ -323,8 +354,7 @@ public final class NTFSOrchestrator {
     }
 
     private func recoverCollapsedKnownManagedMountsAfterScanFailure(
-        _ scanError: Error,
-        allowLastKnownState: Bool
+        _ scanError: Error
     ) -> ReconcileResult? {
         guard let mounter, !knownStates.isEmpty else {
             return nil
@@ -352,10 +382,7 @@ public final class NTFSOrchestrator {
                 continue
             }
 
-            guard let collapsedState = collapsedManagedState(for: state, reason: collapsedReason) else {
-                transientManagedMountProbeFailures.remove(state.stableIdentity)
-                continue
-            }
+            let collapsedState = state.transition(mode: .unmounted, reason: collapsedReason)
             if !shouldAttempt(for: state.stableIdentity) {
                 updatedStates[state.stableIdentity] = collapsedState
                 lastError = collapsedState.reason
@@ -367,68 +394,41 @@ public final class NTFSOrchestrator {
                 let recoveredState = try recoverCollapsedKnownManagedVolume(
                     state: state,
                     consoleUser: consoleUser,
-                    using: mounter,
-                    allowLastKnownState: allowLastKnownState
+                    using: mounter
                 )
                 updatedStates[state.stableIdentity] = recoveredState
                 clearBackoff(state.stableIdentity)
             } catch {
                 let delay = registerFailure(state.stableIdentity)
                 let reason = "\(collapsedState.reason). Recovery failed: \(error.localizedDescription). retry in \(Int(delay))s"
-                updatedStates[state.stableIdentity] = ManagedVolumeState(
-                    deviceIdentifier: state.deviceIdentifier,
-                    stableIdentity: state.stableIdentity,
-                    parentWholeDisk: state.parentWholeDisk,
-                    parentWholeDiskName: state.parentWholeDiskName,
-                    volumeName: state.volumeName,
-                    mountPoint: state.mountPoint,
-                    isExternal: state.isExternal,
-                    mode: .unmounted,
-                    reason: reason,
-                    lastTransitionAt: Date()
-                )
+                updatedStates[state.stableIdentity] = state.transition(mode: .unmounted, reason: reason)
                 lastError = reason
                 Log.warning("Collapsed managed mount recovery failed for \(state.stableIdentity): \(reason)")
             }
         }
 
-	        guard attemptedRecovery else {
-	            return nil
-	        }
-	
-	        knownStates = updatedStates
-	        refreshKnownDeviceIdentifiers()
-	        return reconcileResult(from: updatedStates, lastError: lastError)
-	    }
-
-    private func collapsedManagedMountReason(for state: ManagedVolumeState) -> String? {
-        let mountPointExists = mountPathExists(state.mountPoint)
-        guard !mountPointExists || !managedMountPointIsActive(state.mountPoint) else {
+        guard attemptedRecovery else {
             return nil
         }
 
-        return mountPointExists
-            ? "NTFS Access managed mount point is no longer an active filesystem mount while refreshing disk state; remount required"
-            : "NTFS Access managed mount point disappeared while refreshing disk state; remount required"
+        knownStates = updatedStates
+        return reconcileResult(from: updatedStates, lastError: lastError)
     }
 
-    private func collapsedManagedState(for state: ManagedVolumeState, reason: String? = nil) -> ManagedVolumeState? {
-        let reason = reason ?? collapsedManagedMountReason(for: state)
-        guard let reason else {
-            return nil
-        }
-        return ManagedVolumeState(
-            deviceIdentifier: state.deviceIdentifier,
-            stableIdentity: state.stableIdentity,
-            parentWholeDisk: state.parentWholeDisk,
-            parentWholeDiskName: state.parentWholeDiskName,
-            volumeName: state.volumeName,
-            mountPoint: state.mountPoint,
-            isExternal: state.isExternal,
-            mode: .unmounted,
-            reason: reason,
-            lastTransitionAt: Date()
+    private func collapsedManagedMountReason(for state: ManagedVolumeState) -> String? {
+        let observation = observeMountPoint(
+            state.mountPoint,
+            deviceIdentifier: state.deviceIdentifier
         )
+        guard !observation.exists || !observation.isActiveForDevice else {
+            return verifiedMountFingerprintMatches(state)
+                ? nil
+                : "NTFS Access could not verify the mounted filesystem fingerprint while refreshing disk state; refusing to retain green read-write state"
+        }
+
+        return observation.exists
+            ? "NTFS Access managed mount point is no longer an active filesystem mount while refreshing disk state; remount required"
+            : "NTFS Access managed mount point disappeared while refreshing disk state; remount required"
     }
 
     private func recoverKnownVolumesAfterScanFailure(_ scanError: Error) -> ReconcileResult? {
@@ -437,87 +437,62 @@ public final class NTFSOrchestrator {
         }
 
         var recoveredVolumes: [DiskVolume] = []
-        var unrecoveredStableIdentities: [String] = []
-        var removedStableIdentities: [String] = []
-        let knownPairs = knownDeviceIdentifiersByStableIdentity.sorted { $0.key < $1.key }
-        for (stableIdentity, identifier) in knownPairs {
+        var retained: [String: ManagedVolumeState] = [:]
+        var removedCount = 0
+        for (stableIdentity, state) in knownStates.sorted(by: { $0.key < $1.key }) {
+            let identifier = state.deviceIdentifier
             do {
-                let recoveredVolume = try scanner.info(for: identifier)
-                    .mergingPhysicalDriveMetadata(
-                        parentWholeDisk: knownStates[stableIdentity]?.parentWholeDisk,
-                        parentWholeDiskName: knownStates[stableIdentity]?.parentWholeDiskName
-                    )
-                if recoveredVolume.stableIdentity != stableIdentity {
-                    removedStableIdentities.append(stableIdentity)
-                    Log.warning("Known NTFS volume \(stableIdentity) at \(identifier) is now \(recoveredVolume.stableIdentity); removing stale managed state")
-                } else if recoveredVolume.isNTFS {
-                    recoveredVolumes.append(recoveredVolume)
+                let authoritativeRecovered = try scanner.info(for: identifier)
+                if knownVolumesByStableIdentity[stableIdentity]?.matchesDurableIdentity(of: authoritativeRecovered) != true {
+                    removedCount += 1
+                    Log.warning("Known NTFS volume \(stableIdentity) at \(identifier) is now \(authoritativeRecovered.stableIdentity); removing stale managed state")
+                } else if authoritativeRecovered.isNTFS,
+                          let expected = knownVolumesByStableIdentity[stableIdentity] {
+                    let recoveredVolume = authoritativeRecovered
+                        .mergingVerifiedDisplayMetadata(from: expected)
+                    recoveredVolumes.append(recoveredVolume.copyWithStableIdentity(stableIdentity))
                 } else {
-                    removedStableIdentities.append(stableIdentity)
-                    let filesystem = recoveredVolume.filesystemName ?? recoveredVolume.filesystemType ?? "non-NTFS"
+                    removedCount += 1
+                    let filesystem = authoritativeRecovered.filesystemName ?? authoritativeRecovered.filesystemType ?? "non-NTFS"
                     Log.warning("Known NTFS volume \(stableIdentity) at \(identifier) is now \(filesystem); removing stale managed state")
                 }
             } catch {
                 if scanner.deviceNoLongerPresent(error) {
-                    removedStableIdentities.append(stableIdentity)
+                    removedCount += 1
                     Log.warning("Known NTFS volume \(stableIdentity) at \(identifier) is no longer present; removing stale managed state")
                 } else {
-                    unrecoveredStableIdentities.append(stableIdentity)
+                    retained[stableIdentity] = state
                 }
             }
         }
-        guard !recoveredVolumes.isEmpty || !removedStableIdentities.isEmpty else {
+        guard !recoveredVolumes.isEmpty || removedCount > 0 else {
             return nil
         }
 
-        let statesToRetain = knownStatesWithCollapsedManagedMountsMarked(consoleUser: ConsoleUser.current())
-        Log.warning("Global NTFS scan failed; refreshing \(recoveredVolumes.count) known NTFS volume(s) directly, removing \(removedStableIdentities.count) reformatted volume(s), and retaining \(unrecoveredStableIdentities.count) previous state(s): \(scanError.localizedDescription)")
-        let refreshedResult: ReconcileResult
-        if recoveredVolumes.isEmpty {
-            knownStates = [:]
-            refreshedResult = ReconcileResult(
-                volumes: [],
-                health: .healthy,
-                lastError: "",
-                managedVolumeCount: 0,
-                degradedVolumeCount: 0
-            )
-        } else {
-            refreshedResult = reconcile(
-                volumes: recoveredVolumes,
-                excludedRetainedStableIdentities: Set(removedStableIdentities)
-            )
-        }
-        guard !unrecoveredStableIdentities.isEmpty || !removedStableIdentities.isEmpty else {
-            return refreshedResult
-        }
-
-        var mergedStates = Dictionary(uniqueKeysWithValues: refreshedResult.volumes.map { ($0.stableIdentity, $0) })
-        for stableIdentity in unrecoveredStableIdentities {
-            guard !removedStableIdentities.contains(stableIdentity) else {
-                continue
-            }
-            if let previous = statesToRetain[stableIdentity] {
-                mergedStates[stableIdentity] = previous
-            }
-        }
-        knownStates = mergedStates
-        refreshKnownDeviceIdentifiers()
-        pruneTracking(toActiveStableIdentities: Set(mergedStates.keys))
-        return reconcileResult(from: mergedStates, lastError: refreshedResult.lastError)
+        Log.warning("Global NTFS scan failed; refreshing \(recoveredVolumes.count) known NTFS volume(s) directly, removing \(removedCount) absent or reformatted volume(s), and retaining \(retained.count) previous state(s): \(scanError.localizedDescription)")
+        return reconcile(volumes: recoveredVolumes, retaining: retained)
     }
 
     private func reconcile(
         volumes: [DiskVolume],
-        excludedRetainedStableIdentities: Set<String> = []
+        retaining siblings: [String: ManagedVolumeState]? = nil
     ) -> ReconcileResult {
-        let volumes = volumesWithDisambiguatedDuplicateIdentities(volumes)
+        let previousMutationDependencyReport = mutationDependencyReport
+        mutationDependencyReport = nil
+        defer {
+            mutationDependencyReport = previousMutationDependencyReport
+        }
+
+        invalidateMountObservationCache()
         let consoleUser = ConsoleUser.current()
         var newStates: [String: ManagedVolumeState] = [:]
         var lastError = ""
 
         for volume in volumes {
             let id = volume.stableIdentity
+            if !userEjectedStableIdentities.contains(id) {
+                knownVolumesByStableIdentity[id] = volume
+            }
 
             if userEjectedStableIdentities.contains(id) {
                 newStates[id] = userEjectedState(for: volume)
@@ -532,11 +507,15 @@ public final class NTFSOrchestrator {
             }
 
             do {
-                let resultState = try convergeVolume(
-                    volume: volume,
-                    consoleUser: consoleUser
-                )
+                let resultState = try Shell.runtimeMetrics.measureStage(identifier: "volume_convergence") {
+                    try convergeVolume(volume: volume, consoleUser: consoleUser)
+                }
                 newStates[id] = resultState
+                if resultState.mode == .readWrite, resultState.reason.isEmpty {
+                    recordVerifiedMountFingerprint(for: resultState)
+                } else {
+                    verifiedMountFingerprints.removeValue(forKey: id)
+                }
                 if resultState.mode == .unmounted && !resultState.reason.isEmpty {
                     lastError = resultState.reason
                     Log.warning("Reconcile reported \(id) unmounted: \(resultState.reason)")
@@ -546,6 +525,7 @@ public final class NTFSOrchestrator {
                 }
                 clearBackoff(id)
             } catch {
+                invalidateDependencyReportCache()
                 let delay = registerFailure(id)
                 let reason = "\(error.localizedDescription). retry in \(Int(delay))s"
                 lastError = reason
@@ -560,46 +540,67 @@ public final class NTFSOrchestrator {
             }
         }
 
-        retainActiveKnownManagedMounts(
-            missingFrom: volumes,
-            excluding: excludedRetainedStableIdentities,
-            into: &newStates
-        )
+        // A partial inventory names the siblings it could not refresh. A full
+        // inventory may retain omitted volumes only with a live managed mount.
+        for (id, state) in siblings ?? knownStates where newStates[id] == nil {
+            guard !newStates.values.contains(where: { $0.deviceIdentifier == state.deviceIdentifier }) else {
+                continue
+            }
+            if let retained = retainedAfterRefresh(state, partial: siblings != nil) {
+                newStates[id] = retained
+            }
+        }
+        for id in knownStates.keys where newStates[id] == nil {
+            clearTracking(for: id)
+            knownVolumesByStableIdentity.removeValue(forKey: id)
+        }
         knownStates = newStates
-        refreshKnownDeviceIdentifiers()
-        pruneTracking(toActiveStableIdentities: Set(newStates.keys))
         return reconcileResult(from: newStates, lastError: lastError)
     }
 
-    private func retainActiveKnownManagedMounts(
-        missingFrom volumes: [DiskVolume],
-        excluding excludedStableIdentities: Set<String>,
-        into newStates: inout [String: ManagedVolumeState]
-    ) {
-        let seenStableIdentities = Set(volumes.map(\.stableIdentity))
-        for state in knownStates.values
-            where state.mode == .readWrite
-                && isKnownNTFSAccessWritableState(state)
-                && !seenStableIdentities.contains(state.stableIdentity)
-                && !excludedStableIdentities.contains(state.stableIdentity)
-                && newStates[state.stableIdentity] == nil {
-            guard !state.mountPoint.isEmpty,
-                  mountPathExists(state.mountPoint),
-                  managedMountPointIsActive(state.mountPoint) else {
-                continue
+    private func retainedAfterRefresh(_ state: ManagedVolumeState, partial: Bool) -> ManagedVolumeState? {
+        guard state.mode == .readWrite else { return partial ? state : nil }
+        if isKnownNTFSAccessWritableState(state) {
+            guard !state.mountPoint.isEmpty else {
+                return partial ? state.transition(mode: .unmounted, reason: "Managed mount point is missing") : nil
             }
-
-            Log.warning("Retaining active NTFS Access mount \(state.stableIdentity) at \(state.mountPoint) after scan omitted it")
-            newStates[state.stableIdentity] = state
+            let observation = observeMountPoint(state.mountPoint, deviceIdentifier: state.deviceIdentifier)
+            if !observation.exists || !observation.isActiveForDevice {
+                if !partial, observation.unavailable,
+                   let verified = verifiedMountFingerprints[state.stableIdentity],
+                   scanner.stillListsMount(verified) {
+                    return degradedStateAfterUnverifiedMount(
+                        state, reason: "The drive is still mounted, but its current write status could not be verified."
+                    )
+                }
+                guard partial, let reason = collapsedManagedMountReason(for: state) else { return nil }
+                return state.transition(mode: .unmounted, reason: reason)
+            }
+        } else if !partial {
+            return nil
         }
+        guard verifiedMountFingerprintMatches(state) else {
+            return degradedStateAfterUnverifiedMount(
+                state,
+                reason: "Unable to verify the mounted filesystem fingerprint during refresh; refusing to retain green read-write state"
+            )
+        }
+        if !partial {
+            Log.warning("Retaining active NTFS Access mount \(state.stableIdentity) at \(state.mountPoint) after scan omitted it")
+        }
+        return state
     }
 
     private func reconcileResult(from states: [String: ManagedVolumeState], lastError initialLastError: String) -> ReconcileResult {
-        let degradedCount = states.values.filter { $0.mode == .readOnly }.count
-        let warnings = states.values
+        let orderedStates = states.values.sorted { $0.deviceIdentifier < $1.deviceIdentifier }
+        let degradedCount = orderedStates.reduce(into: 0) { count, state in
+            if state.mode == .readOnly {
+                count += 1
+            }
+        }
+        let warnings = orderedStates
             .filter { $0.mode == .readWrite && !$0.reason.isEmpty }
-            .sorted { $0.deviceIdentifier < $1.deviceIdentifier }
-        let unmountedIssue = states.values.first {
+        let unmountedIssue = orderedStates.first {
             $0.mode == .unmounted
                 && !$0.reason.isEmpty
                 && !isUserEjectedReason($0.reason)
@@ -620,7 +621,7 @@ public final class NTFSOrchestrator {
         }
 
         return ReconcileResult(
-            volumes: states.values.sorted { $0.deviceIdentifier < $1.deviceIdentifier },
+            volumes: orderedStates,
             health: health,
             lastError: lastError,
             managedVolumeCount: states.count,
@@ -674,8 +675,28 @@ public final class NTFSOrchestrator {
                     return retainedState
                 }
 
-                nativeReadOnlyFallback.insert(volume.stableIdentity)
-                confirmedWritableNTFSAccessDevices.remove(volume.stableIdentity)
+                if shouldAttemptManagedRecoveryAfterWriteFailure(
+                    volume: volume,
+                    verificationFailure: verificationFailure
+                ) {
+                    Log.warning("Managed write probe failed hard for \(volume.stableIdentity); attempting one controlled remount")
+                    return try remountCollapsedManagedVolume(
+                        volume: volume,
+                        fallbackState: verificationFailure,
+                        consoleUser: consoleUser,
+                        using: mounter
+                    )
+                }
+
+                if verificationFailure.mode == .readWrite {
+                    clearNativeReadOnlyFallback(volume.stableIdentity)
+                    if mountConfiguration.isManagedMountPoint(volume.mountPoint) || volume.isManagedByNTFSAccessBundle {
+                        confirmedWritableNTFSAccessDevices.insert(volume.stableIdentity)
+                    }
+                } else {
+                    nativeReadOnlyFallback.insert(volume.stableIdentity)
+                    confirmedWritableNTFSAccessDevices.remove(volume.stableIdentity)
+                }
                 return verificationFailure
             }
 
@@ -717,12 +738,17 @@ public final class NTFSOrchestrator {
                 )
             }
 
-            if shouldAttemptNativeReadOnlyTakeover(for: volume, using: mounter) {
+            switch nativeReadOnlyTakeoverDecision(for: volume, using: mounter) {
+            case .attempt(let preflightProbeResult, let rawDeviceReadable):
                 return try takeOverNativeReadOnlyVolume(
                     volume: volume,
                     consoleUser: consoleUser,
-                    using: mounter
+                    using: mounter,
+                    preflightProbeResult: preflightProbeResult,
+                    preflightRawDeviceReadable: rawDeviceReadable
                 )
+            case .wait:
+                break
             }
 
             let hadFallback = nativeReadOnlyFallback.contains(volume.stableIdentity)
@@ -740,99 +766,80 @@ public final class NTFSOrchestrator {
             )
         }
 
-        let workingVolume = volume
+        invalidateNativeReadOnlyProbe(for: volume.stableIdentity)
+        let workingVolume = try revalidatedVolumeForMutation(
+            volume,
+            operation: "mounting"
+        )
 
-        let probeResult = probe.checkWriteSafety(deviceNode: workingVolume.deviceNode)
+        let writableMountAttempt = attemptWritablePreferredPath(
+            volume: workingVolume,
+            user: consoleUser,
+            using: mounter
+        )
+        var probeResult = ProbeResult(safeForWrite: true, reason: "writable mount completed")
         var fallbackReason = ""
+        var userWriteProbePassed = false
 
-        if probeResult.safeForWrite {
-            do {
-                try mountWritablePreferredPath(volume: workingVolume, user: consoleUser, using: mounter)
-            } catch {
-                Log.warning("Writable mount failed for \(volume.stableIdentity); falling back to read-only: \(error.localizedDescription)")
-                fallbackReason = "Writable mount failed; fell back to read-only: \(error.localizedDescription)"
-                do {
-                    _ = try mounter.mountReadOnly(volume: workingVolume, user: consoleUser)
-                } catch {
-                    let ntfsAccessReadOnlyError = error
-                    Log.warning("NTFS Access read-only mount failed for \(volume.stableIdentity); restoring native read-only: \(ntfsAccessReadOnlyError.localizedDescription)")
-                    do {
-                        try mounter.mountNativeReadOnly(deviceIdentifier: volume.deviceIdentifier)
-                    } catch {
-                        throw AppError(
-                            message: "NTFS Access mount failed: \(fallbackReason). Native macOS read-only restore also failed: \(error.localizedDescription)"
-                        )
-                    }
-                    let refreshed = try scanner.info(for: volume.deviceIdentifier)
-                    return restoredNativeReadOnlyState(
-                        refreshed: refreshed,
-                        fallbackReason: fallbackReason,
-                        nativeRestoreError: ntfsAccessReadOnlyError
-                    )
-                }
-            }
-        } else {
+        switch writableMountAttempt {
+        case .mounted(let verified):
+            userWriteProbePassed = verified
+        case .safetyFailure(let result):
+            probeResult = result
             if isRawDiskAccessDeniedMessage(probeResult.reason) {
-                if formatterPersonalityIsReady() {
-                    do {
-                        try mountWritablePreferredPath(volume: workingVolume, user: consoleUser, using: mounter)
-                        let refreshed = try scanner.info(for: workingVolume.deviceIdentifier)
-                        if let verifiedState = verifiedWritableState(
-                            for: refreshed,
-                            consoleUser: consoleUser,
-                            unverifiedReason: "Registered writable mount after raw probe denial could not be verified"
-                        ) {
-                            clearNativeReadOnlyFallback(volume.stableIdentity)
-                            clearBackoff(volume.stableIdentity)
-                            return verifiedState
-                        }
-                    } catch {
-                        Log.warning("Registered writable mount after raw probe denial failed for \(volume.stableIdentity); restoring native read-only: \(error.localizedDescription)")
-                        do {
-                            try mounter.mountNativeReadOnly(deviceIdentifier: volume.deviceIdentifier)
-                        } catch {
-                            throw AppError(
-                                message: "macOS denied raw disk access to \(volume.deviceNode). Registered NTFS Access mount failed: \(fallbackReason). Native macOS read-only restore also failed: \(error.localizedDescription)"
-                            )
-                        }
-                        let refreshed = try scanner.info(for: volume.deviceIdentifier)
-                            .mergingPhysicalDriveMetadata(from: volume)
-                        nativeReadOnlyFallback.insert(volume.stableIdentity)
-                        deferNativeReadOnlyTakeover(volume.stableIdentity)
-                        clearBackoff(volume.stableIdentity)
-                        return ManagedVolumeState(
-                            volume: refreshed,
-                            mode: refreshed.isMounted ? .readOnly : .unmounted,
-                            reason: "NTFS Access mount failed after raw probe denial; restored native macOS read-only mount: \(error.localizedDescription)",
-                            lastTransitionAt: Date()
-                        )
-                    }
-                } else {
-                    do {
-                        try mounter.mountNativeReadOnly(deviceIdentifier: volume.deviceIdentifier)
-                    } catch {
-                        throw AppError(
-                            message: "macOS denied raw disk access to \(volume.deviceNode). Native macOS read-only restore also failed: \(error.localizedDescription)"
-                        )
-                    }
-                    let refreshed = try scanner.info(for: volume.deviceIdentifier)
-                        .mergingPhysicalDriveMetadata(from: volume)
-                    nativeReadOnlyFallback.insert(volume.stableIdentity)
-                    deferNativeReadOnlyTakeover(volume.stableIdentity)
-                    clearBackoff(volume.stableIdentity)
-                    return ManagedVolumeState(
-                        volume: refreshed,
-                        mode: refreshed.isMounted ? .readOnly : .unmounted,
-                        reason: "Native macOS read-only mount retained because raw disk access is not authorized. Grant Full Disk Access to NTFS Access.app, then reconnect the drive.",
-                        lastTransitionAt: Date()
+                do {
+                    try mountNativeReadOnlyRevalidated(workingVolume, using: mounter)
+                } catch {
+                    throw AppError(
+                        message: "macOS denied raw disk access to \(volume.deviceNode). Native macOS read-only restore also failed: \(error.localizedDescription)"
                     )
                 }
+                let refreshed = try verifiedRefreshedVolume(
+                    afterMounting: volume,
+                    operation: "verifying native read-only restoration"
+                )
+                nativeReadOnlyFallback.insert(volume.stableIdentity)
+                deferNativeReadOnlyTakeover(volume.stableIdentity)
+                clearBackoff(volume.stableIdentity)
+                return ManagedVolumeState(
+                    volume: refreshed,
+                    mode: refreshed.isMounted ? .readOnly : .unmounted,
+                    reason: "Native macOS read-only mount retained because raw disk access is not authorized. Grant Full Disk Access to NTFS Access.app, then reconnect the drive.",
+                    lastTransitionAt: Date()
+                )
             }
 
             do {
-                _ = try mounter.mountReadOnly(volume: workingVolume, user: consoleUser)
+                _ = try mountReadOnlyRevalidated(workingVolume, user: consoleUser, using: mounter)
             } catch {
                 throw error
+            }
+        case .mountFailure(let error):
+            if error is NTFSWorkerExitError { throw error }
+            Log.warning("Writable mount failed for \(volume.stableIdentity); falling back to read-only: \(error.localizedDescription)")
+            fallbackReason = "Writable mount failed; fell back to read-only: \(error.localizedDescription)"
+            do {
+                _ = try mountReadOnlyRevalidated(workingVolume, user: consoleUser, using: mounter)
+            } catch {
+                if error is NTFSWorkerExitError { throw error }
+                let ntfsAccessReadOnlyError = error
+                Log.warning("NTFS Access read-only mount failed for \(volume.stableIdentity); restoring native read-only: \(ntfsAccessReadOnlyError.localizedDescription)")
+                do {
+                    try mountNativeReadOnlyRevalidated(workingVolume, using: mounter)
+                } catch {
+                    throw AppError(
+                        message: "NTFS Access mount failed: \(fallbackReason). Native macOS read-only restore also failed: \(error.localizedDescription)"
+                    )
+                }
+                let refreshed = try verifiedRefreshedVolume(
+                    afterMounting: workingVolume,
+                    operation: "verifying native read-only restoration"
+                )
+                return restoredNativeReadOnlyState(
+                    refreshed: refreshed,
+                    fallbackReason: fallbackReason,
+                    nativeRestoreError: ntfsAccessReadOnlyError
+                )
             }
         }
 
@@ -850,6 +857,15 @@ public final class NTFSOrchestrator {
             if reason.isEmpty {
                 reason = "mount command returned success but volume not mounted"
             }
+        } else if userWriteProbePassed, refreshed.isMounted, refreshed.isWritable {
+            clearNativeReadOnlyFallback(volume.stableIdentity)
+            confirmedWritableNTFSAccessDevices.insert(volume.stableIdentity)
+            return ManagedVolumeState(
+                volume: refreshed.mergingVerifiedDisplayMetadata(from: volume),
+                mode: .readWrite,
+                reason: "",
+                lastTransitionAt: Date()
+            )
         } else if let verifiedState = verifiedWritableState(
             for: refreshed,
             consoleUser: consoleUser,
@@ -860,19 +876,25 @@ public final class NTFSOrchestrator {
             reason = ""
             return verifiedState
         } else {
+            let verificationFailure = unverifiedWritableState(
+                for: refreshed,
+                consoleUser: consoleUser,
+                fallbackReason: "mount command returned success but writable access could not be verified"
+            )
+            if let verificationFailure, verificationFailure.mode == .readWrite {
+                clearNativeReadOnlyFallback(volume.stableIdentity)
+                confirmedWritableNTFSAccessDevices.insert(volume.stableIdentity)
+                return verificationFailure
+            }
             nativeReadOnlyFallback.insert(volume.stableIdentity)
             mode = .readOnly
             if reason.isEmpty {
-                reason = unverifiedWritableState(
-                    for: refreshed,
-                    consoleUser: consoleUser,
-                    fallbackReason: "mount command returned success but writable access could not be verified"
-                )?.reason ?? "volume mounted read-only"
+                reason = verificationFailure?.reason ?? "volume mounted read-only"
             }
         }
 
         return ManagedVolumeState(
-            volume: refreshed.mergingPhysicalDriveMetadata(from: volume),
+            volume: refreshed.mergingVerifiedDisplayMetadata(from: volume),
             mode: mode,
             reason: reason,
             lastTransitionAt: Date()
@@ -882,9 +904,12 @@ public final class NTFSOrchestrator {
     private func takeOverNativeReadOnlyVolume(
         volume: DiskVolume,
         consoleUser: ConsoleUser,
-        using mounter: VolumeMounting
+        using mounter: VolumeMounting,
+        preflightProbeResult: ProbeResult? = nil,
+        preflightRawDeviceReadable: Bool? = nil
     ) throws -> ManagedVolumeState {
-        let probeResult = probe.checkWriteSafety(deviceNode: volume.deviceNode)
+        let probeResult = preflightProbeResult
+            ?? cachedNativeReadOnlyProbeResult(for: volume, at: now())
         guard probeResult.safeForWrite
             || isRawDiskAccessDeniedMessage(probeResult.reason)
             || isTransientRawDeviceBusyMessage(probeResult.reason) else {
@@ -899,13 +924,16 @@ public final class NTFSOrchestrator {
         }
 
         let canUseRegisteredPersonality = formatterPersonalityIsReady()
-        guard canUseRegisteredPersonality || mounter.canReadRawDevice(volume.deviceNode) else {
+        let rawDeviceReadable = preflightRawDeviceReadable
+            ?? mounter.canReadRawDevice(volume.deviceNode)
+        guard canUseRegisteredPersonality || rawDeviceReadable else {
             return rawAccessDeniedNativeReadOnlyState(for: volume)
         }
 
         do {
             try ensureUnmounted(volume: volume, using: mounter)
         } catch {
+            if error is NTFSWorkerExitError { throw error }
             nativeReadOnlyFallback.insert(volume.stableIdentity)
             clearBackoff(volume.stableIdentity)
             return ManagedVolumeState(
@@ -916,7 +944,7 @@ public final class NTFSOrchestrator {
             )
         }
 
-        let unmounted = unmountedStateAfterTakeoverUnmount(for: volume)
+        let unmounted = try unmountedStateAfterTakeoverUnmount(for: volume)
 
         guard probeResult.safeForWrite else {
             let bypassableProbeFailure = isRawDiskAccessDeniedMessage(probeResult.reason)
@@ -940,6 +968,7 @@ public final class NTFSOrchestrator {
                         return verifiedState
                     }
                 } catch {
+                    if error is NTFSWorkerExitError { throw error }
                     Log.warning("Registered writable takeover after raw probe denial failed for \(volume.stableIdentity): \(error.localizedDescription)")
                     nativeReadOnlyFallback.insert(volume.stableIdentity)
                     deferNativeReadOnlyTakeover(volume.stableIdentity)
@@ -947,7 +976,7 @@ public final class NTFSOrchestrator {
                 }
             }
 
-            try mounter.mountNativeReadOnly(deviceIdentifier: volume.deviceIdentifier)
+            try mountNativeReadOnlyRevalidated(unmounted, using: mounter)
             let refreshed = refreshedStateAfterMount(
                 deviceIdentifier: volume.deviceIdentifier,
                 fallbackVolume: unmounted,
@@ -971,6 +1000,7 @@ public final class NTFSOrchestrator {
         do {
             try mountWritablePreferredPath(volume: unmounted, user: consoleUser, using: mounter)
         } catch {
+            if error is NTFSWorkerExitError { throw error }
             Log.warning("Writable takeover failed for \(volume.stableIdentity); falling back to NTFS Access read-only: \(error.localizedDescription)")
             fallbackReason = "Writable takeover failed; fell back to NTFS Access read-only: \(error.localizedDescription)"
             if isRawDiskAccessDeniedMessage(error.localizedDescription) {
@@ -978,7 +1008,7 @@ public final class NTFSOrchestrator {
                 deferNativeReadOnlyTakeover(volume.stableIdentity)
                 clearBackoff(volume.stableIdentity)
                 do {
-                    try mounter.mountNativeReadOnly(deviceIdentifier: volume.deviceIdentifier)
+                    try mountNativeReadOnlyRevalidated(unmounted, using: mounter)
                 } catch {
                     throw AppError(
                         message: "\(fallbackReason). Native macOS read-only restore also failed: \(error.localizedDescription)"
@@ -998,10 +1028,11 @@ public final class NTFSOrchestrator {
                 )
             }
             do {
-                _ = try mounter.mountReadOnly(volume: unmounted, user: consoleUser)
+                _ = try mountReadOnlyRevalidated(unmounted, user: consoleUser, using: mounter)
             } catch {
+                if error is NTFSWorkerExitError { throw error }
                 Log.warning("NTFS Access read-only takeover failed for \(volume.stableIdentity); restoring native read-only: \(error.localizedDescription)")
-                try mounter.mountNativeReadOnly(deviceIdentifier: volume.deviceIdentifier)
+                try mountNativeReadOnlyRevalidated(unmounted, using: mounter)
                 let refreshed = refreshedStateAfterMount(
                     deviceIdentifier: volume.deviceIdentifier,
                     fallbackVolume: unmounted,
@@ -1102,99 +1133,178 @@ public final class NTFSOrchestrator {
         return "NTFS volume is mounted read-only outside the NTFS Access managed mountpoint"
     }
 
+    @discardableResult
     private func mountWritablePreferredPath(
         volume: DiskVolume,
         user: ConsoleUser,
         using mounter: VolumeMounting
-    ) throws {
-        if shouldUseRegisteredFilesystemPersonality(for: volume) {
+    ) throws -> Bool {
+        try requireReadyDependenciesForMutation()
+        // Callers have already performed a durable-identity refresh. The
+        // block-device binder repeats the attachment/geometry check immediately
+        // before opening the device, so another diskutil info here only adds
+        // latency to the same mutation transaction.
+        var currentVolume = volume
+        var needsFreshVolumeAfterRegisteredAttempt = false
+        if shouldUseRegisteredFilesystemPersonality(for: currentVolume) {
             do {
-                try mounter.mountUsingRegisteredPersonality(deviceIdentifier: volume.deviceIdentifier, readOnly: false)
-                if let refreshed = try? scanner.info(for: volume.deviceIdentifier) {
-                    if registeredWritableMountIsUsable(refreshed, by: user) {
-                        confirmedWritableNTFSAccessDevices.insert(volume.stableIdentity)
-                        return
-                    }
+                invalidateMountObservationCache()
+                do {
+                    try mounter.mountUsingRegisteredPersonality(
+                        volume: currentVolume,
+                        readOnly: false
+                    )
+                } catch {
+                    deferRegisteredMountRetry(for: volume.stableIdentity)
+                    throw error
+                }
+                invalidateMountObservationCache()
+                let refreshed = try revalidatedVolumeForMutation(
+                    volume,
+                    operation: "verifying registered read-write mount"
+                )
+                switch registeredWritableMountVerification(refreshed, by: user) {
+                case .passed:
+                    clearRegisteredMountRetry(for: volume.stableIdentity)
+                    confirmedWritableNTFSAccessDevices.insert(volume.stableIdentity)
+                    return true
+                case .mountedButUserWriteProbeFailed:
+                    return false
+                case .unusable:
+                    deferRegisteredMountRetry(for: volume.stableIdentity)
+                    break
+                }
 
-                    let mountPoint = refreshed.mountPoint ?? "(none)"
-                    Log.warning("Registered filesystem mount for \(volume.stableIdentity) completed but is not writable and user-accessible at \(mountPoint); retrying direct NTFS Access path")
-                    if refreshed.isMounted {
-                        try ensureUnmounted(volume: volume, using: mounter)
-                    }
+                let mountPoint = refreshed.mountPoint ?? "(none)"
+                Log.warning("Registered filesystem mount for \(volume.stableIdentity) completed but is not writable and user-accessible at \(mountPoint); retrying direct NTFS Access path")
+                if refreshed.isMounted {
+                    invalidateMountObservationCache()
+                    try ensureUnmounted(volume: refreshed, using: mounter)
+                    invalidateMountObservationCache()
+                    needsFreshVolumeAfterRegisteredAttempt = true
                 } else {
-                    Log.warning("Registered filesystem mount for \(volume.stableIdentity) completed but disk state could not be refreshed; retrying direct NTFS Access path")
-                    try? mounter.unmount(deviceIdentifier: volume.deviceIdentifier, mountPoint: nil, force: true)
+                    currentVolume = refreshed
                 }
             } catch {
+                if error is NTFSWorkerExitError { throw error }
+                invalidateMountObservationCache()
                 Log.warning("Registered filesystem mount failed for \(volume.stableIdentity); retrying direct NTFS Access path: \(error.localizedDescription)")
-                if let refreshed = try? scanner.info(for: volume.deviceIdentifier), refreshed.isMounted {
-                    do {
-                        try ensureUnmounted(volume: volume, using: mounter)
-                    } catch {
-                        Log.warning("Unable to clear mount left after registered filesystem failure for \(volume.stableIdentity): \(error.localizedDescription)")
-                    }
+                let refreshed = try revalidatedVolumeForMutation(
+                    volume,
+                    operation: "recovering from registered mount failure"
+                )
+                if refreshed.isMounted {
+                    invalidateMountObservationCache()
+                    try ensureUnmounted(volume: refreshed, using: mounter)
+                    invalidateMountObservationCache()
+                    needsFreshVolumeAfterRegisteredAttempt = true
+                } else {
+                    currentVolume = refreshed
                 }
             }
         }
 
-        _ = try mounter.mountReadWrite(volume: volume, user: user)
+        if needsFreshVolumeAfterRegisteredAttempt {
+            currentVolume = try revalidatedVolumeForMutation(
+                volume,
+                operation: "starting direct read-write mount"
+            )
+        }
+        guard !currentVolume.isMounted else {
+            throw AppError(message: "Volume \(volume.deviceIdentifier) became mounted before the direct read-write mount could start")
+        }
+        invalidateMountObservationCache()
+        if let boundSafetyMounter = mounter as? BoundWriteSafetyMounting {
+            _ = try boundSafetyMounter.mountReadWriteWithBoundSafety(volume: currentVolume, user: user)
+        } else {
+            let probeResult = probe.checkWriteSafety(deviceNode: currentVolume.deviceNode)
+            guard probeResult.safeForWrite else {
+                throw WritableMountSafetyError(
+                    deviceIdentifier: currentVolume.deviceIdentifier,
+                    probeResult: probeResult
+                )
+            }
+            _ = try mounter.mountReadWrite(volume: currentVolume, user: user)
+        }
+        invalidateMountObservationCache()
+        return false
     }
 
-    private func registeredWritableMountIsUsable(_ volume: DiskVolume, by consoleUser: ConsoleUser) -> Bool {
-        verifiedWritableState(
+    private func attemptWritablePreferredPath(
+        volume: DiskVolume,
+        user: ConsoleUser,
+        using mounter: VolumeMounting
+    ) -> WritableMountAttempt {
+        do {
+            let userWriteProbePassed = try mountWritablePreferredPath(
+                volume: volume,
+                user: user,
+                using: mounter
+            )
+            return .mounted(userWriteProbePassed: userWriteProbePassed)
+        } catch let error as WritableMountSafetyError {
+            return .safetyFailure(error.probeResult)
+        } catch {
+            return .mountFailure(error)
+        }
+    }
+
+    private func registeredWritableMountVerification(
+        _ volume: DiskVolume,
+        by consoleUser: ConsoleUser
+    ) -> RegisteredWritableMountVerification {
+        if let mountPoint = volume.mountPoint,
+           mountConfiguration.isManagedMountPoint(mountPoint),
+           !isManagedMountPointAccessible(mountPoint, to: consoleUser) {
+            return .unusable
+        }
+        guard volume.isMounted, volume.isWritable else {
+            return .unusable
+        }
+        if let state = unverifiedWritableState(
             for: volume,
             consoleUser: consoleUser,
-            unverifiedReason: "registered filesystem mount is not verified writable"
-        ) != nil
+            fallbackReason: "registered filesystem mount is not verified writable"
+        ) {
+            return state.mode == .readWrite
+                ? .mountedButUserWriteProbeFailed
+                : .unusable
+        }
+        return .passed
     }
 
     private func recoverCollapsedKnownManagedVolume(
         state: ManagedVolumeState,
         consoleUser: ConsoleUser,
-        using mounter: VolumeMounting,
-        allowLastKnownState: Bool
+        using mounter: VolumeMounting
     ) throws -> ManagedVolumeState {
-        let currentVolume: DiskVolume
-        do {
-            let refreshed = try scanner.info(for: state.deviceIdentifier)
-                .mergingPhysicalDriveMetadata(
-                    parentWholeDisk: state.parentWholeDisk,
-                    parentWholeDiskName: state.parentWholeDiskName
-                )
-            guard refreshed.stableIdentity == state.stableIdentity,
-                  refreshed.isNTFS else {
-                throw AppError(message: "could not verify current identity for \(state.stableIdentity) at \(state.deviceIdentifier)")
-            }
-            currentVolume = refreshed
-        } catch {
-            guard allowLastKnownState else {
-                throw AppError(message: "could not verify current identity for \(state.stableIdentity) at \(state.deviceIdentifier)")
-            }
-            Log.warning("Recovering \(state.stableIdentity) from last known state because diskutil info is unavailable: \(error.localizedDescription)")
-            currentVolume = DiskVolume(
-                deviceIdentifier: state.deviceIdentifier,
-                deviceNode: "/dev/\(state.deviceIdentifier)",
-                stableIdentity: state.stableIdentity,
-                parentWholeDisk: state.parentWholeDisk,
-                parentWholeDiskName: state.parentWholeDiskName,
-                volumeName: state.volumeName,
-                mediaName: state.volumeName,
-                filesystemType: "ntfs",
-                filesystemName: "Windows NT Filesystem",
-                mountPoint: nil,
-                isMounted: false,
-                isWritable: false,
-                isInternal: !state.isExternal
-            )
+        guard let expectedVolume = knownVolumesByStableIdentity[state.stableIdentity] else {
+            throw AppError(message: "could not recover the previously verified device identity for \(state.stableIdentity)")
         }
+        let authoritativeCurrent = try scanner.info(for: state.deviceIdentifier)
+        guard authoritativeCurrent.isNTFS,
+              volume(authoritativeCurrent, matchesStableIdentity: state.stableIdentity),
+              expectedVolume.matchesDurableIdentity(of: authoritativeCurrent) else {
+            throw AppError(message: "could not verify current identity for \(state.stableIdentity) at \(state.deviceIdentifier)")
+        }
+        let currentVolume = authoritativeCurrent
+            .mergingVerifiedDisplayMetadata(from: expectedVolume)
+
+        let probeResult = probe.checkWriteSafety(deviceNode: currentVolume.deviceNode)
+        guard probeResult.safeForWrite else {
+            throw AppError(message: "writable recovery safety probe failed for \(state.stableIdentity): \(probeResult.reason)")
+        }
+
+        try ensureUnmounted(volume: currentVolume, using: mounter)
 
         let volume = DiskVolume(
             deviceIdentifier: currentVolume.deviceIdentifier,
             deviceNode: currentVolume.deviceNode,
-            stableIdentity: currentVolume.stableIdentity,
+            stableIdentity: state.stableIdentity,
             volumeUUID: currentVolume.volumeUUID,
             diskUUID: currentVolume.diskUUID,
             mediaUUID: currentVolume.mediaUUID,
+            physicalDriveIdentity: currentVolume.physicalDriveIdentity,
             parentWholeDisk: currentVolume.parentWholeDisk,
             parentWholeDiskName: currentVolume.parentWholeDiskName,
             partitionMapPartitionOffset: currentVolume.partitionMapPartitionOffset,
@@ -1211,12 +1321,17 @@ public final class NTFSOrchestrator {
         let staleMountPoint = state.mountPoint.isEmpty
             ? mountConfiguration.mountPoint(for: volume)
             : state.mountPoint
-        try? mounter.unmount(
-            deviceIdentifier: currentVolume.deviceIdentifier,
-            mountPoint: staleMountPoint,
-            force: true
+        guard !staleMountPoint.isEmpty else {
+            throw AppError(message: "could not determine a managed mount point for \(state.stableIdentity)")
+        }
+        let mountVolume = try revalidatedVolumeForMutation(
+            volume,
+            operation: "recovering managed read-write mount"
         )
-        _ = try mounter.mountReadWrite(volume: volume, user: consoleUser)
+        guard !mountVolume.isMounted else {
+            throw AppError(message: "Volume \(volume.deviceIdentifier) became mounted before managed recovery could start")
+        }
+        _ = try mounter.mountReadWrite(volume: mountVolume, user: consoleUser)
 
         let refreshed = refreshedStateAfterMount(
             deviceIdentifier: currentVolume.deviceIdentifier,
@@ -1248,16 +1363,20 @@ public final class NTFSOrchestrator {
         )
     }
 
-    private func unmountedStateAfterTakeoverUnmount(for volume: DiskVolume) -> DiskVolume {
-        if let refreshed = try? scanner.info(for: volume.deviceIdentifier),
-           refreshed.stableIdentity == volume.stableIdentity {
-            return refreshed
-                .mergingPhysicalDriveMetadata(from: volume)
-                .copyForMountState(mountPoint: nil, isMounted: false, isWritable: false)
+    private func unmountedStateAfterTakeoverUnmount(for volume: DiskVolume) throws -> DiskVolume {
+        let refreshed = try scanner.info(for: volume.deviceIdentifier)
+        guard refreshed.isNTFS,
+              self.volume(refreshed, matchesStableIdentity: volume.stableIdentity),
+              volume.matchesDurableIdentity(of: refreshed) else {
+            throw AppError(message: "Volume identity changed after unmounting \(volume.deviceIdentifier); refusing writable takeover")
         }
-
-        Log.warning("Disk state for \(volume.stableIdentity) could not be refreshed after native read-only unmount; continuing writable takeover from last known volume identity")
-        return volume.copyForMountState(mountPoint: nil, isMounted: false, isWritable: false)
+        guard !refreshed.isMounted else {
+            throw AppError(message: "Volume \(volume.deviceIdentifier) is still mounted after the takeover unmount")
+        }
+        return refreshed
+            .mergingVerifiedDisplayMetadata(from: volume)
+            .copyWithStableIdentity(volume.stableIdentity)
+            .copyForMountState(mountPoint: nil, isMounted: false, isWritable: false)
     }
 
     private func refreshedStateAfterMount(
@@ -1267,23 +1386,35 @@ public final class NTFSOrchestrator {
         expectedWritable: Bool
     ) -> DiskVolume {
         if let refreshed = try? scanner.info(for: deviceIdentifier),
-           refreshed.stableIdentity == fallbackVolume.stableIdentity {
-            return refreshed.mergingPhysicalDriveMetadata(from: fallbackVolume)
+           volume(refreshed, matchesStableIdentity: fallbackVolume.stableIdentity),
+           fallbackVolume.matchesDurableIdentity(of: refreshed) {
+            // Disk Arbitration can lag a successful mount. Reuse fresh identity,
+            // but require the kernel's exact filesystem and flags for mount state.
+            if !refreshed.isMounted, refreshed.isNTFS, refreshed.hasDurableIdentity {
+                let observation = scanner.mountedObservation(at: fallbackMountPoint)
+                if let fingerprint = observation.fingerprint,
+                   fingerprint.filesystemType.lowercased().contains("fuse"),
+                   fingerprintMatchesVolume(
+                       fingerprint, deviceIdentifier: deviceIdentifier,
+                       mountPoint: fallbackMountPoint
+                   ),
+                   let writable = observation.isWritable {
+                    return refreshed
+                        .mergingVerifiedDisplayMetadata(from: fallbackVolume)
+                        .copyWithStableIdentity(fallbackVolume.stableIdentity)
+                        .copyForMountState(
+                            mountPoint: fallbackMountPoint, isMounted: true,
+                            isWritable: writable, hasAuthoritativeMountState: true
+                        )
+                }
+            }
+            return refreshed
+                .mergingVerifiedDisplayMetadata(from: fallbackVolume)
+                .copyWithStableIdentity(fallbackVolume.stableIdentity)
         }
 
         let expectedMode = expectedWritable ? "writable" : "read-only"
         Log.warning("Disk state for \(fallbackVolume.stableIdentity) could not be refreshed after \(expectedMode) mount; reporting provisional state as unverified")
-        if expectedWritable,
-           !fallbackMountPoint.isEmpty,
-           mountPathExists(fallbackMountPoint),
-           managedMountPointIsActive(fallbackMountPoint) {
-            return fallbackVolume.copyForMountState(
-                mountPoint: fallbackMountPoint,
-                isMounted: true,
-                isWritable: true
-            )
-        }
-
         return fallbackVolume.copyForMountState(
             mountPoint: fallbackMountPoint,
             isMounted: false,
@@ -1292,14 +1423,80 @@ public final class NTFSOrchestrator {
     }
 
     private func shouldUseRegisteredFilesystemPersonality(for volume: DiskVolume) -> Bool {
-        volume.isManagedByNTFSAccessBundle || formatterPersonalityIsReady()
+        guard volume.isManagedByNTFSAccessBundle || formatterPersonalityIsReady() else {
+            return false
+        }
+
+        guard registeredMountFailureCooldown > 0,
+              let nextAttempt = nextRegisteredMountAttemptAt[volume.stableIdentity] else {
+            return true
+        }
+
+        guard now() >= nextAttempt else {
+            return false
+        }
+        nextRegisteredMountAttemptAt.removeValue(forKey: volume.stableIdentity)
+        return true
+    }
+
+    private func deferRegisteredMountRetry(for stableIdentity: String) {
+        guard registeredMountFailureCooldown > 0 else {
+            return
+        }
+        nextRegisteredMountAttemptAt[stableIdentity] = now().addingTimeInterval(registeredMountFailureCooldown)
+    }
+
+    private func clearRegisteredMountRetry(for stableIdentity: String) {
+        nextRegisteredMountAttemptAt.removeValue(forKey: stableIdentity)
     }
 
     private func formatterPersonalityIsReady() -> Bool {
-        let report = dependencyCheck()
+        let report = currentDependencyReport()
         return report.formatterBundleInstalled
             && report.formatterPersonalityRegistered
             && report.formatterProbeOrders.contains { _, order in order <= 1_000 }
+    }
+
+    private func currentDependencyReport(forceRefresh: Bool = false) -> DependencyReport {
+        let currentDate = now()
+        if !forceRefresh,
+           dependencyReportCacheTTL > 0,
+           let cachedDependencyReport,
+           let cachedDependencyReportAt,
+           currentDate.timeIntervalSince(cachedDependencyReportAt) < dependencyReportCacheTTL {
+            return cachedDependencyReport
+        }
+
+        let report = dependencyCheck()
+        cachedDependencyReport = report
+        cachedDependencyReportAt = currentDate
+        return report
+    }
+
+    private func invalidateDependencyReportCache() {
+        cachedDependencyReport = nil
+        cachedDependencyReportAt = nil
+        mutationDependencyReport = nil
+    }
+
+    private func requireReadyDependenciesForMutation() throws {
+        let report: DependencyReport
+        if let mutationDependencyReport {
+            report = mutationDependencyReport
+        } else {
+            report = currentDependencyReport(forceRefresh: true)
+            mutationDependencyReport = report
+        }
+        guard report.ntfs3gPath != nil,
+              report.macFUSEHelperPath != nil,
+              report.mountReady else {
+            let detail = report.mountIssues.joined(separator: "; ")
+            throw AppError(
+                message: detail.isEmpty
+                    ? "NTFS Access dependencies are not ready for a mount mutation"
+                    : detail
+            )
+        }
     }
 
     private func isKnownNTFSAccessWritableState(_ state: ManagedVolumeState) -> Bool {
@@ -1318,9 +1515,21 @@ public final class NTFSOrchestrator {
               volume.isMounted,
               volume.isWritable,
               let mountPoint = volume.mountPoint,
-              !mountPoint.isEmpty,
-              mountPathExists(mountPoint),
-              managedMountPointIsActive(mountPoint) else {
+              !mountPoint.isEmpty else {
+            return nil
+        }
+
+        let observation = observeMountPoint(
+            mountPoint,
+            deviceIdentifier: volume.deviceIdentifier
+        )
+        guard observation.exists,
+              observation.isActiveForDevice,
+              verifiedMountFingerprintMatches(
+                  previous,
+                  currentVolume: volume,
+                  observedFingerprint: observation.fingerprint
+              ) else {
             return nil
         }
 
@@ -1339,6 +1548,7 @@ public final class NTFSOrchestrator {
     private func isTransientWriteProbeTimeout(_ reason: String) -> Bool {
         let lowercased = reason.lowercased()
         let isWriteProbeFailure = lowercased.contains("signed-in user write probe failed")
+            || lowercased.contains("actual writes are failing")
         let isTimeout = lowercased.contains("timed out")
             || lowercased.contains("timeout")
             || lowercased.contains("command timed out")
@@ -1358,6 +1568,15 @@ public final class NTFSOrchestrator {
             return nil
         }
 
+        let currentDeviceIdentifier = currentVolume?.deviceIdentifier ?? previous.deviceIdentifier
+        let observation = observeMountPoint(
+            previous.mountPoint,
+            deviceIdentifier: currentDeviceIdentifier
+        )
+        guard observation.exists, observation.isActiveForDevice else {
+            return nil
+        }
+
         if let currentVolume,
            let currentMountPoint = currentVolume.mountPoint,
            currentVolume.isMounted,
@@ -1365,6 +1584,18 @@ public final class NTFSOrchestrator {
            !currentMountPoint.isEmpty,
            currentMountPoint != previous.mountPoint {
             return nil
+        }
+
+        if !verifiedMountFingerprintMatches(
+            previous,
+            currentVolume: currentVolume,
+            observedFingerprint: observation.fingerprint
+        ) {
+            return degradedStateAfterUnverifiedMount(
+                previous,
+                currentVolume: currentVolume,
+                reason: "Unable to verify the mounted filesystem fingerprint after a transient probe failure; refusing to retain green read-write state"
+            )
         }
 
         guard transientManagedMountProbeFailures.insert(previous.stableIdentity).inserted else {
@@ -1387,50 +1618,100 @@ public final class NTFSOrchestrator {
         )
     }
 
-    private func shouldAttemptNativeReadOnlyTakeover(for volume: DiskVolume, using mounter: VolumeMounting) -> Bool {
+    private func nativeReadOnlyTakeoverDecision(
+        for volume: DiskVolume,
+        using mounter: VolumeMounting
+    ) -> NativeReadOnlyTakeoverDecision {
         guard nativeReadOnlyFallback.contains(volume.stableIdentity) else {
-            return true
+            return .attempt(preflightProbeResult: nil, rawDeviceReadable: nil)
         }
 
-        return canRetryNativeReadOnlyFallback(volume, using: mounter)
-    }
-
-    private func canRetryNativeReadOnlyFallback(_ volume: DiskVolume, using mounter: VolumeMounting) -> Bool {
-        let probeResult = probe.checkWriteSafety(deviceNode: volume.deviceNode)
+        let currentDate = now()
+        let probeResult = cachedNativeReadOnlyProbeResult(for: volume, at: currentDate)
         guard probeResult.safeForWrite else {
             guard isRawDiskAccessDeniedMessage(probeResult.reason) else {
-                return false
+                return .wait
             }
 
             guard let nextAttempt = nextNativeReadOnlyTakeoverAttemptAt[volume.stableIdentity] else {
-                return true
+                return .attempt(preflightProbeResult: probeResult, rawDeviceReadable: nil)
             }
 
-            return now() >= nextAttempt
+            return currentDate >= nextAttempt
+                ? .attempt(preflightProbeResult: probeResult, rawDeviceReadable: nil)
+                : .wait
         }
 
         if formatterPersonalityIsReady() {
             if let nextAttempt = nextNativeReadOnlyTakeoverAttemptAt[volume.stableIdentity],
-               now() < nextAttempt {
-                return false
+               currentDate < nextAttempt {
+                return .wait
             }
-            return true
+            return .attempt(preflightProbeResult: probeResult, rawDeviceReadable: nil)
         }
 
         if shouldCheckRawAccessReadiness(for: volume.stableIdentity) {
-            if mounter.canReadRawDevice(volume.deviceNode) {
+            let rawDeviceReadable = mounter.canReadRawDevice(volume.deviceNode)
+            if rawDeviceReadable {
                 clearNativeReadOnlyRetryDelay(volume.stableIdentity)
-                return true
+                return .attempt(
+                    preflightProbeResult: probeResult,
+                    rawDeviceReadable: true
+                )
             }
             deferRawAccessReadinessCheck(volume.stableIdentity)
+            if let nextAttempt = nextNativeReadOnlyTakeoverAttemptAt[volume.stableIdentity],
+               currentDate < nextAttempt {
+                return .wait
+            }
+            return .attempt(
+                preflightProbeResult: probeResult,
+                rawDeviceReadable: false
+            )
         }
 
-        if let nextAttempt = nextNativeReadOnlyTakeoverAttemptAt[volume.stableIdentity],
-           now() < nextAttempt {
-            return false
+        return .attempt(preflightProbeResult: probeResult, rawDeviceReadable: nil)
+    }
+
+    private func cachedNativeReadOnlyProbeResult(
+        for volume: DiskVolume,
+        at currentDate: Date
+    ) -> ProbeResult {
+        let identity = nativeReadOnlyProbeIdentity(for: volume)
+        if nativeReadOnlyProbeCacheTTL > 0,
+           let cached = nativeReadOnlyProbeCache[volume.stableIdentity],
+           cached.identity == identity,
+           currentDate >= cached.checkedAt,
+           currentDate.timeIntervalSince(cached.checkedAt) < nativeReadOnlyProbeCacheTTL {
+            return cached.result
         }
 
-        return true
+        let result = probe.checkWriteSafety(deviceNode: volume.deviceNode)
+        if nativeReadOnlyProbeCacheTTL > 0 {
+            nativeReadOnlyProbeCache[volume.stableIdentity] = NativeReadOnlyProbeCacheEntry(
+                identity: identity,
+                result: result,
+                checkedAt: currentDate
+            )
+        } else {
+            nativeReadOnlyProbeCache.removeValue(forKey: volume.stableIdentity)
+        }
+        return result
+    }
+
+    private func nativeReadOnlyProbeIdentity(for volume: DiskVolume) -> String {
+        [
+            volume.intrinsicStableIdentity,
+            volume.deviceNode,
+            volume.volumeUUID ?? "",
+            volume.diskUUID ?? "",
+            volume.mediaUUID ?? "",
+            volume.physicalDriveIdentity ?? "",
+            volume.partitionMapPartitionOffset.map(String.init) ?? "",
+            volume.size.map(String.init) ?? "",
+            volume.filesystemType ?? "",
+            volume.mountPoint ?? ""
+        ].joined(separator: "\u{1f}")
     }
 
     private func deferNativeReadOnlyTakeover(_ deviceIdentifier: String) {
@@ -1463,9 +1744,15 @@ public final class NTFSOrchestrator {
     private func clearNativeReadOnlyFallback(_ deviceIdentifier: String) {
         nativeReadOnlyFallback.remove(deviceIdentifier)
         clearNativeReadOnlyRetryDelay(deviceIdentifier)
+        invalidateNativeReadOnlyProbe(for: deviceIdentifier)
+    }
+
+    private func invalidateNativeReadOnlyProbe(for stableIdentity: String) {
+        nativeReadOnlyProbeCache.removeValue(forKey: stableIdentity)
     }
 
     private func clearDurabilityEvidence(_ stableIdentity: String) {
+        lastSuccessfulWriteProbeAt.removeValue(forKey: stableIdentity)
     }
 
     private func remountCollapsedManagedVolume(
@@ -1476,27 +1763,52 @@ public final class NTFSOrchestrator {
     ) throws -> ManagedVolumeState {
         do {
             try ensureUnmounted(volume: volume, using: mounter)
-            let unmounted = try scanner.info(for: volume.deviceIdentifier)
-                .mergingPhysicalDriveMetadata(from: volume)
+            let unmountedRaw = try scanner.info(for: volume.deviceIdentifier)
+            guard volume.matchesDurableIdentity(of: unmountedRaw),
+                  unmountedRaw.isNTFS,
+                  self.volume(unmountedRaw, matchesStableIdentity: volume.stableIdentity),
+                  !unmountedRaw.isMounted else {
+                throw AppError(message: "Volume identity or mount state changed after unmounting \(volume.deviceIdentifier)")
+            }
+            let unmounted = unmountedRaw
+                .mergingVerifiedDisplayMetadata(from: volume)
+                .copyWithStableIdentity(volume.stableIdentity)
             try mountWritablePreferredPath(volume: unmounted, user: consoleUser, using: mounter)
-            let refreshed = try scanner.info(for: volume.deviceIdentifier)
-                .mergingPhysicalDriveMetadata(from: volume)
-            if let verifiedState = verifiedWritableState(
-                for: refreshed,
-                consoleUser: consoleUser,
-                unverifiedReason: "Managed mount recovery did not produce a verified writable mount"
-            ) {
-                nativeReadOnlyFallback.remove(volume.stableIdentity)
-                clearBackoff(volume.stableIdentity)
-                return verifiedState
+            let refreshedRaw = try scanner.info(for: volume.deviceIdentifier)
+            guard volume.matchesDurableIdentity(of: refreshedRaw),
+                  refreshedRaw.isNTFS,
+                  self.volume(refreshedRaw, matchesStableIdentity: volume.stableIdentity) else {
+                throw AppError(message: "Volume identity changed after remounting \(volume.deviceIdentifier)")
+            }
+            let refreshed = refreshedRaw
+                .mergingVerifiedDisplayMetadata(from: volume)
+                .copyWithStableIdentity(volume.stableIdentity)
+            if !refreshed.isMounted || !refreshed.isWritable {
+                return ManagedVolumeState(
+                    volume: refreshed,
+                    mode: refreshed.isMounted ? .readOnly : .unmounted,
+                    reason: "Managed mount recovery did not produce a writable mount",
+                    lastTransitionAt: Date()
+                )
             }
 
-            return ManagedVolumeState(
+            if let verificationFailure = unverifiedWritableState(
+                for: refreshed,
+                consoleUser: consoleUser,
+                fallbackReason: "Managed mount recovery did not produce a verified writable mount"
+            ) {
+                return verificationFailure
+            }
+
+            let verifiedState = ManagedVolumeState(
                 volume: refreshed,
-                mode: refreshed.isMounted ? .readOnly : .unmounted,
-                reason: "Managed mount recovery did not produce a writable mount",
+                mode: .readWrite,
+                reason: "",
                 lastTransitionAt: Date()
             )
+            nativeReadOnlyFallback.remove(volume.stableIdentity)
+            clearBackoff(volume.stableIdentity)
+            return verifiedState
         } catch {
             throw AppError(message: "\(fallbackState.reason). Remount recovery failed: \(error.localizedDescription)")
         }
@@ -1542,8 +1854,12 @@ public final class NTFSOrchestrator {
             return nil
         }
 
-        let exists = mountPathExists(mountPoint)
-        let activeMount = exists && managedMountPointIsActive(mountPoint)
+        let observation = observeMountPoint(
+            mountPoint,
+            deviceIdentifier: volume.deviceIdentifier
+        )
+        let exists = observation.exists
+        let activeMount = observation.exists && observation.isActiveForDevice
         if activeMount && (!isManagedMountPoint || isManagedMountPointAccessible(mountPoint, to: consoleUser)) {
             return nil
         }
@@ -1615,7 +1931,7 @@ public final class NTFSOrchestrator {
             fallbackReason: unverifiedReason
         ) {
             Log.warning("Writable verification failed for \(volume.stableIdentity): \(failure.reason)")
-            return nil
+            return failure.mode == .readWrite ? failure : nil
         }
 
         return ManagedVolumeState(
@@ -1641,40 +1957,114 @@ public final class NTFSOrchestrator {
             )
         }
 
-        if !mountPathExists(mountPoint) {
-            Log.warning("Writable verification could not preflight mount point path \(mountPoint); continuing to signed-in user write probe")
-        }
-
-        if mountPathExists(mountPoint),
-           mountConfiguration.isManagedMountPoint(mountPoint),
-           !managedMountPointIsActive(mountPoint) {
+        let observation = observeMountPoint(
+            mountPoint,
+            deviceIdentifier: volume.deviceIdentifier
+        )
+        guard observation.isActiveForDevice else {
             return ManagedVolumeState(
                 volume: volume,
                 mountPoint: mountPoint,
                 mode: .unmounted,
-                reason: "\(fallbackReason): managed mount point is not an active filesystem mount",
+                reason: "\(fallbackReason): mount point is not backed by \(volume.deviceNode)",
                 lastTransitionAt: Date()
             )
+        }
+
+        if canReuseSuccessfulWriteProbe(
+            for: volume,
+            mountPoint: mountPoint,
+            observation: observation
+        ) {
+            return nil
         }
 
         if case let .failure(error) = mountPointWriteProbe(mountPoint, consoleUser) {
+            lastSuccessfulWriteProbeAt.removeValue(forKey: volume.stableIdentity)
+            let detail = error.localizedDescription
+            let lowercased = detail.lowercased()
+            let explicitlyReadOnly = lowercased.contains("read-only file system")
+                || lowercased.contains("read only file system")
+                || lowercased.contains("erofs")
+            let reportsWritable = volume.isMounted && volume.isWritable && !explicitlyReadOnly
+            let reason: String
+            let mode: VolumeMode
+            if reportsWritable && (lowercased.contains("no space left") || lowercased.contains("enospc")) {
+                reason = "Volume remains mounted read-write, but it has no free space: \(detail)"
+                mode = .readWrite
+            } else if reportsWritable && (lowercased.contains("quota") || lowercased.contains("edquot")) {
+                reason = "Volume remains mounted read-write, but its write quota is exhausted: \(detail)"
+                mode = .readWrite
+            } else if reportsWritable && (
+                lowercased.contains("permission denied")
+                    || lowercased.contains("operation not permitted")
+                    || lowercased.contains("eacces")
+                    || lowercased.contains("eperm")
+            ) {
+                reason = "Volume remains mounted read-write, but filesystem permissions or ACLs denied the signed-in user write probe: \(detail)"
+                mode = .readWrite
+            } else if explicitlyReadOnly {
+                reason = "\(fallbackReason): signed-in user write probe failed at \(mountPoint): \(detail)"
+                mode = .readOnly
+            } else {
+                reason = "\(fallbackReason): signed-in user write probe failed at \(mountPoint): \(detail)"
+                mode = .unmounted
+            }
             return ManagedVolumeState(
                 volume: volume,
                 mountPoint: mountPoint,
-                mode: .readOnly,
-                reason: "\(fallbackReason): signed-in user write probe failed at \(mountPoint): \(error.localizedDescription)",
+                mode: mode,
+                reason: reason,
                 lastTransitionAt: Date()
             )
         }
 
+        lastSuccessfulWriteProbeAt[volume.stableIdentity] = now()
         return nil
+    }
+
+    private func canReuseSuccessfulWriteProbe(
+        for volume: DiskVolume,
+        mountPoint: String,
+        observation: MountObservation
+    ) -> Bool {
+        guard writeProbeRevalidationInterval > 0,
+              volume.isMounted,
+              volume.isWritable,
+              let previous = knownStates[volume.stableIdentity],
+              previous.mode == .readWrite,
+              previous.mountPoint == mountPoint,
+              observation.isActiveForDevice,
+              verifiedMountFingerprintMatches(
+                previous,
+                currentVolume: volume,
+                observedFingerprint: observation.fingerprint
+              ),
+              let lastProbeAt = lastSuccessfulWriteProbeAt[volume.stableIdentity] else {
+            return false
+        }
+        return now().timeIntervalSince(lastProbeAt) < writeProbeRevalidationInterval
+    }
+
+    private func shouldAttemptManagedRecoveryAfterWriteFailure(
+        volume: DiskVolume,
+        verificationFailure: ManagedVolumeState
+    ) -> Bool {
+        guard verificationFailure.mode == .unmounted,
+              volume.isMounted,
+              volume.isWritable,
+              mountConfiguration.isManagedMountPoint(volume.mountPoint) || volume.isManagedByNTFSAccessBundle,
+              !isTransientWriteProbeTimeout(verificationFailure.reason) else {
+            return false
+        }
+        return true
     }
 
     private func shouldAttempt(for identifier: String) -> Bool {
         guard let nextRetryAt = nextRetryAt[identifier] else {
             return true
         }
-        return Date() >= nextRetryAt
+        return now() >= nextRetryAt
     }
 
     private func registerFailure(_ identifier: String) -> TimeInterval {
@@ -1691,44 +2081,34 @@ public final class NTFSOrchestrator {
         nextRetryAt.removeValue(forKey: identifier)
     }
 
-    private func refreshKnownDeviceIdentifiers() {
-        knownDeviceIdentifiersByStableIdentity = Dictionary(
-            uniqueKeysWithValues: knownStates.values.map { ($0.stableIdentity, $0.deviceIdentifier) }
-        )
-    }
-
-    private func pruneTracking(toActiveStableIdentities activeStableIdentities: Set<String>) {
-        failureCount = failureCount.filter { activeStableIdentities.contains($0.key) }
-        nextRetryAt = nextRetryAt.filter { activeStableIdentities.contains($0.key) }
-        nativeReadOnlyFallback = nativeReadOnlyFallback.filter { activeStableIdentities.contains($0) }
-        nextNativeReadOnlyTakeoverAttemptAt = nextNativeReadOnlyTakeoverAttemptAt.filter { activeStableIdentities.contains($0.key) }
-        nextRawAccessReadinessCheckAt = nextRawAccessReadinessCheckAt.filter { activeStableIdentities.contains($0.key) }
-        confirmedWritableNTFSAccessDevices = confirmedWritableNTFSAccessDevices.filter { activeStableIdentities.contains($0) }
-        transientManagedMountProbeFailures = transientManagedMountProbeFailures.filter { activeStableIdentities.contains($0) }
-        userEjectedStableIdentities = userEjectedStableIdentities.filter { activeStableIdentities.contains($0) }
-    }
-
     private func userEjectedState(for volume: DiskVolume) -> ManagedVolumeState {
         ManagedVolumeState(
             volume: volume,
             mountPoint: "",
             mode: .unmounted,
-            reason: "User ejected this NTFS partition. Click Fix to mount it again.",
+            reason: "User unmounted this NTFS partition. Click Fix to mount it again.",
             lastTransitionAt: Date()
         )
     }
 
     private func isUserEjectedReason(_ reason: String) -> Bool {
-        reason.localizedCaseInsensitiveContains("user ejected")
+        reason.localizedCaseInsensitiveContains("user unmounted")
+            || reason.localizedCaseInsensitiveContains("user ejected")
     }
 
     private func volumesWithDisambiguatedDuplicateIdentities(_ volumes: [DiskVolume]) -> [DiskVolume] {
-        let duplicates = duplicateStableIdentities(in: volumes)
+        let physicallyBound = volumes.map { volume in
+            let preferredIdentity = preferredStableIdentity(for: volume)
+            return preferredIdentity == volume.stableIdentity
+                ? volume
+                : volume.copyWithStableIdentity(preferredIdentity)
+        }
+        let duplicates = duplicateStableIdentities(in: physicallyBound)
         guard !duplicates.isEmpty else {
-            return volumes
+            return physicallyBound
         }
 
-        return volumes.map { volume in
+        return physicallyBound.map { volume in
             guard duplicates.contains(volume.stableIdentity) else {
                 return volume
             }
@@ -1747,10 +2127,167 @@ public final class NTFSOrchestrator {
     }
 
     private func disambiguatedStableIdentity(for volume: DiskVolume) -> String {
+        if volume.physicalDriveIdentity != nil {
+            let parent = volume.parentWholeDisk ?? "unknown-parent"
+            return "\(preferredStableIdentity(for: volume))-parent-\(parent)-device-\(volume.deviceIdentifier)"
+        }
         let parent = volume.parentWholeDisk ?? "device-\(volume.deviceIdentifier)"
         let offset = volume.partitionMapPartitionOffset.map(String.init) ?? "unknown-offset"
         let size = volume.size.map(String.init) ?? "unknown-size"
-        return "\(volume.stableIdentity)-layout-\(parent)-\(offset)-\(size)"
+        return "\(volume.intrinsicStableIdentity)-layout-\(parent)-\(offset)-\(size)"
+    }
+
+    private func preferredStableIdentity(for volume: DiskVolume) -> String {
+        guard let physicalDriveIdentity = volume.physicalDriveIdentity,
+              let offset = volume.partitionMapPartitionOffset,
+              let size = volume.size else {
+            return volume.stableIdentity
+        }
+        let intrinsicIdentity = volume.intrinsicStableIdentity == volume.deviceIdentifier
+            ? "physicalvolume"
+            : volume.intrinsicStableIdentity
+        return "\(intrinsicIdentity)-physical-\(physicalDriveIdentity)-layout-\(offset)-\(size)"
+    }
+
+    private func revalidatedVolumeForMutation(
+        _ expected: DiskVolume,
+        operation: String
+    ) throws -> DiskVolume {
+        let current = try scanner.info(for: expected.deviceIdentifier)
+        guard current.isNTFS,
+              current.deviceIdentifier == expected.deviceIdentifier,
+              volume(current, matchesStableIdentity: expected.stableIdentity),
+              mutationIdentityMatches(expected: expected, current: current),
+              !configuration.manageExternalOnly || current.isExternal else {
+            throw AppError(
+                message: "Current device identity for \(expected.deviceIdentifier) could not be verified before \(operation); refusing to target a possibly replaced disk"
+            )
+        }
+        return current
+            .mergingVerifiedDisplayMetadata(from: expected)
+            .copyWithStableIdentity(expected.stableIdentity)
+    }
+
+    private func mutationIdentityMatches(expected: DiskVolume, current: DiskVolume) -> Bool {
+        expected.matchesDurableIdentity(of: current)
+    }
+
+    private func verifiedRefreshedVolume(
+        afterMounting expected: DiskVolume,
+        operation: String
+    ) throws -> DiskVolume {
+        let current = try scanner.info(for: expected.deviceIdentifier)
+        guard current.isNTFS,
+              volume(current, matchesStableIdentity: expected.stableIdentity),
+              expected.matchesDurableIdentity(of: current) else {
+            throw AppError(
+                message: "Current device identity for \(expected.deviceIdentifier) could not be verified while \(operation); refusing to report a possibly replaced disk"
+            )
+        }
+        return current
+            .mergingVerifiedDisplayMetadata(from: expected)
+            .copyWithStableIdentity(expected.stableIdentity)
+    }
+
+    private func mountReadOnlyRevalidated(
+        _ expected: DiskVolume,
+        user: ConsoleUser,
+        using mounter: VolumeMounting
+    ) throws -> String {
+        try requireReadyDependenciesForMutation()
+        let current = try revalidatedVolumeForMutation(expected, operation: "mounting read-only")
+        guard !current.isMounted else {
+            throw AppError(message: "Volume \(expected.deviceIdentifier) became mounted before the read-only mount could start")
+        }
+        invalidateMountObservationCache()
+        let mountPoint = try mounter.mountReadOnly(volume: current, user: user)
+        invalidateMountObservationCache()
+        return mountPoint
+    }
+
+    private func mountNativeReadOnlyRevalidated(
+        _ expected: DiskVolume,
+        using mounter: VolumeMounting
+    ) throws {
+        let current = try revalidatedVolumeForMutation(expected, operation: "restoring native read-only access")
+        guard !current.isMounted else {
+            throw AppError(message: "Volume \(expected.deviceIdentifier) became mounted before native read-only recovery could start")
+        }
+        invalidateMountObservationCache()
+        try mounter.mountNativeReadOnly(volume: current)
+        invalidateMountObservationCache()
+    }
+
+    private func volume(_ volume: DiskVolume, matchesStableIdentity expectedIdentity: String) -> Bool {
+        volume.stableIdentity == expectedIdentity
+            || volume.intrinsicStableIdentity == expectedIdentity
+            || preferredStableIdentity(for: volume) == expectedIdentity
+            || disambiguatedStableIdentity(for: volume) == expectedIdentity
+    }
+
+    private func mountPointIsActiveForDevice(_ mountPoint: String, deviceIdentifier: String) -> Bool {
+        observeMountPoint(
+            mountPoint,
+            deviceIdentifier: deviceIdentifier
+        ).isActiveForDevice
+    }
+
+    private func recordVerifiedMountFingerprint(for state: ManagedVolumeState) {
+        guard !state.mountPoint.isEmpty,
+              let fingerprint = observeMountPoint(
+                state.mountPoint,
+                deviceIdentifier: state.deviceIdentifier
+              ).fingerprint,
+              fingerprintMatchesVolume(fingerprint, deviceIdentifier: state.deviceIdentifier, mountPoint: state.mountPoint) else {
+            verifiedMountFingerprints.removeValue(forKey: state.stableIdentity)
+            return
+        }
+        verifiedMountFingerprints[state.stableIdentity] = fingerprint
+    }
+
+    private func verifiedMountFingerprintMatches(
+        _ state: ManagedVolumeState,
+        currentVolume: DiskVolume? = nil,
+        observedFingerprint: MountedFilesystemFingerprint? = nil
+    ) -> Bool {
+        let mountPoint = currentVolume?.mountPoint ?? state.mountPoint
+        let deviceIdentifier = currentVolume?.deviceIdentifier ?? state.deviceIdentifier
+        let currentFingerprint = observedFingerprint
+            ?? observeMountPoint(mountPoint, deviceIdentifier: deviceIdentifier).fingerprint
+        guard state.mode == .readWrite,
+              !state.mountPoint.isEmpty,
+              let expectedFingerprint = verifiedMountFingerprints[state.stableIdentity],
+              let currentFingerprint,
+              currentFingerprint == expectedFingerprint,
+              fingerprintMatchesVolume(
+                currentFingerprint,
+                deviceIdentifier: deviceIdentifier,
+                mountPoint: mountPoint
+              ) else {
+            return false
+        }
+
+        if let currentVolume,
+           let expectedVolume = knownVolumesByStableIdentity[state.stableIdentity] {
+            return expectedVolume.matchesDurableIdentity(of: currentVolume)
+        }
+        return true
+    }
+
+    private func fingerprintMatchesVolume(
+        _ fingerprint: MountedFilesystemFingerprint,
+        deviceIdentifier: String,
+        mountPoint: String
+    ) -> Bool {
+        let normalizedDevice = deviceIdentifier.hasPrefix("/dev/")
+            ? String(deviceIdentifier.dropFirst("/dev/".count))
+            : deviceIdentifier
+        let expectedSources = ["/dev/\(normalizedDevice)", "/dev/r\(normalizedDevice)"]
+        let filesystem = fingerprint.filesystemType.lowercased()
+        return expectedSources.contains(fingerprint.source)
+            && fingerprint.target == (mountPoint as NSString).standardizingPath
+            && (filesystem.contains("fuse") || filesystem.contains("ntfs"))
+            && (fingerprint.fsid0 != 0 || fingerprint.fsid1 != 0)
     }
 
     private static func defaultManagedMountPointIsActive(_ mountPoint: String) -> Bool {
@@ -1761,6 +2298,43 @@ public final class NTFSOrchestrator {
 
         let mountedOn = mountPointName(from: statBuffer)
         return normalizedPath(mountedOn) == normalizedPath(mountPoint)
+    }
+
+    private static func mountPointName(from statBuffer: statfs) -> String {
+        var mountPointName = statBuffer.f_mntonname
+        let capacity = MemoryLayout.size(ofValue: mountPointName)
+        return withUnsafePointer(to: &mountPointName) { pointer in
+            pointer.withMemoryRebound(to: CChar.self, capacity: capacity) {
+                String(cString: $0)
+            }
+        }
+    }
+
+    private static func normalizedPath(_ path: String) -> String {
+        let standardized = (path as NSString).standardizingPath
+        if standardized.count > 1 && standardized.hasSuffix("/") {
+            return String(standardized.dropLast())
+        }
+        return standardized
+    }
+
+    private func degradedStateAfterUnverifiedMount(
+        _ state: ManagedVolumeState,
+        currentVolume: DiskVolume? = nil,
+        reason: String
+    ) -> ManagedVolumeState {
+        ManagedVolumeState(
+            deviceIdentifier: currentVolume?.deviceIdentifier ?? state.deviceIdentifier,
+            stableIdentity: state.stableIdentity,
+            parentWholeDisk: currentVolume?.parentWholeDisk ?? state.parentWholeDisk,
+            parentWholeDiskName: currentVolume?.parentWholeDiskName ?? state.parentWholeDiskName,
+            volumeName: currentVolume?.volumeName ?? state.volumeName,
+            mountPoint: currentVolume?.mountPoint ?? state.mountPoint,
+            isExternal: currentVolume?.isExternal ?? state.isExternal,
+            mode: .readWrite,
+            reason: reason,
+            lastTransitionAt: state.lastTransitionAt
+        )
     }
 
     private static func defaultMountPointWriteProbe(
@@ -1806,73 +2380,239 @@ public final class NTFSOrchestrator {
         }
     }
 
-    private static func mountPointName(from statBuffer: statfs) -> String {
-        var mountPointName = statBuffer.f_mntonname
-        let capacity = MemoryLayout.size(ofValue: mountPointName)
-        return withUnsafePointer(to: &mountPointName) { pointer in
-            pointer.withMemoryRebound(to: CChar.self, capacity: capacity) {
-                String(cString: $0)
+    private func confirmUnmounted(
+        expected: DiskVolume,
+        stableIdentity: String,
+        volumeName: String
+    ) throws {
+        var lastMountedState: DiskVolume?
+
+        for attempt in 0..<ejectConfirmationAttempts {
+            if let mountPoint = expected.mountPoint,
+               !mountPoint.isEmpty,
+               try expectedMountIsStillPresent(
+                deviceIdentifier: expected.deviceIdentifier,
+                mountPoint: mountPoint
+               ) {
+                lastMountedState = lastMountedState ?? expected
+            } else {
+                let state = try scanner.info(for: expected.deviceIdentifier)
+                guard expected.matchesDurableIdentity(of: state),
+                      state.isNTFS,
+                      volume(state, matchesStableIdentity: stableIdentity) else {
+                    throw AppError(message: "Volume identity changed while confirming the eject of \(expected.deviceIdentifier)")
+                }
+                lastMountedState = state
+                if !state.isMounted {
+                    return
+                }
+            }
+            if attempt + 1 < ejectConfirmationAttempts {
+                sleep(ejectConfirmationPollInterval)
             }
         }
-    }
 
-    private static func normalizedPath(_ path: String) -> String {
-        let standardized = (path as NSString).standardizingPath
-        if standardized.count > 1 && standardized.hasSuffix("/") {
-            return String(standardized.dropLast())
+        // A timeout is an exceptional path. Re-read the durable identity once
+        // before reporting failure so a replacement mount cannot be mistaken
+        // for a slow detach.
+        let finalState = try scanner.info(for: expected.deviceIdentifier)
+        guard expected.matchesDurableIdentity(of: finalState),
+              finalState.isNTFS,
+              volume(finalState, matchesStableIdentity: stableIdentity) else {
+            throw AppError(message: "Volume identity changed while confirming the eject of \(expected.deviceIdentifier)")
         }
-        return standardized
+        lastMountedState = finalState
+        let finalMountStillPresent: Bool
+        if let mountPoint = expected.mountPoint, !mountPoint.isEmpty {
+            finalMountStillPresent = try expectedMountIsStillPresent(
+                deviceIdentifier: expected.deviceIdentifier,
+                mountPoint: mountPoint
+            )
+        } else {
+            finalMountStillPresent = false
+        }
+        if !finalState.isMounted && !finalMountStillPresent {
+            return
+        }
+
+        let mountPoint = lastMountedState?.mountPoint ?? "(unknown)"
+        throw AppError(message: "Unmount command completed but \(volumeName) is still mounted at \(mountPoint)")
     }
 
     private func ensureUnmounted(volume: DiskVolume, using mounter: VolumeMounting) throws {
+        // A successful or partial unmount changes the evidence that the cached
+        // native read-only probe was based on; the next takeover decision must
+        // inspect the current attachment again.
+        invalidateNativeReadOnlyProbe(for: volume.stableIdentity)
         let maxAttempts = 6
         var lastMountedState: DiskVolume?
 
         for attempt in 0..<maxAttempts {
-            let state: DiskVolume
-            do {
-                state = try scanner.info(for: volume.deviceIdentifier)
-            } catch {
-                guard attempt == 0, volume.isMounted else {
-                    throw error
-                }
-                state = volume
-            }
-            guard state.stableIdentity == volume.stableIdentity else {
+            let state = try scanner.info(for: volume.deviceIdentifier)
+            guard volume.matchesDurableIdentity(of: state),
+                  state.isNTFS,
+                  self.volume(state, matchesStableIdentity: volume.stableIdentity) else {
                 throw AppError(message: "Volume identity changed while unmounting \(volume.deviceIdentifier); refusing to unmount \(state.deviceIdentifier)")
             }
             lastMountedState = state
             if !state.isMounted {
+                try mounter.waitForWorkerExit(volume: volume)
                 return
             }
 
-            try mounter.unmount(deviceIdentifier: state.deviceIdentifier, mountPoint: state.mountPoint, force: true)
+            invalidateMountObservationCache()
+            try mounter.unmount(volume: state, force: true)
+            invalidateMountObservationCache()
 
-            let deadline = Date().addingTimeInterval(3)
-            while Date() < deadline {
-                let refreshed: DiskVolume
-                do {
-                    refreshed = try scanner.info(for: volume.deviceIdentifier)
-                } catch {
-                    Log.warning("Unable to confirm \(volume.stableIdentity) unmounted through diskutil after unmount command; proceeding from command success: \(error.localizedDescription)")
-                    return
-                }
-                guard refreshed.stableIdentity == volume.stableIdentity else {
-                    throw AppError(message: "Volume identity changed while waiting for \(volume.deviceIdentifier) to unmount; refusing to continue")
-                }
-                lastMountedState = refreshed
-                if !refreshed.isMounted {
-                    return
-                }
-                Thread.sleep(forTimeInterval: 0.25)
+            guard let mountPoint = state.mountPoint, !mountPoint.isEmpty else {
+                throw AppError(message: "Unable to confirm \(volume.stableIdentity) unmounted because its mount point is unavailable")
+            }
+
+            let detached = try waitForExpectedMountToDetach(
+                deviceIdentifier: volume.deviceIdentifier,
+                mountPoint: mountPoint,
+                timeout: 3,
+                pollInterval: 0.25
+            )
+            let refreshed: DiskVolume
+            do {
+                refreshed = try scanner.info(for: volume.deviceIdentifier)
+            } catch {
+                throw AppError(message: "Unable to confirm \(volume.stableIdentity) unmounted after the unmount command: \(error.localizedDescription)")
+            }
+            guard volume.matchesDurableIdentity(of: refreshed),
+                  refreshed.isNTFS,
+                  self.volume(refreshed, matchesStableIdentity: volume.stableIdentity) else {
+                throw AppError(message: "Volume identity changed while waiting for \(volume.deviceIdentifier) to unmount; refusing to continue")
+            }
+            lastMountedState = refreshed
+            if !detached && !refreshed.isMounted {
+                throw AppError(message: "The mount table still reports \(volume.deviceIdentifier) mounted after disk state reported it unmounted")
+            }
+            if detached && !refreshed.isMounted {
+                return
             }
 
             if attempt < maxAttempts - 1 {
-                Thread.sleep(forTimeInterval: 0.5)
+                sleep(0.5)
             }
         }
 
         let mountPoint = lastMountedState?.mountPoint ?? "(unknown)"
         throw AppError(message: "Volume \(volume.deviceIdentifier) stayed mounted at \(mountPoint) after force-unmount attempts")
+    }
+
+    private func waitForExpectedMountToDetach(
+        deviceIdentifier: String,
+        mountPoint: String,
+        timeout: TimeInterval,
+        pollInterval: TimeInterval
+    ) throws -> Bool {
+        let interval = max(0, pollInterval)
+        let attempts = interval > 0
+            ? max(1, Int(ceil(max(0, timeout) / interval)) + 1)
+            : 1
+
+        for attempt in 0..<attempts {
+            let stillPresent = try expectedMountIsStillPresent(
+                deviceIdentifier: deviceIdentifier,
+                mountPoint: mountPoint
+            )
+            if !stillPresent {
+                return true
+            }
+            if attempt + 1 < attempts {
+                sleep(interval)
+            }
+        }
+        return false
+    }
+
+    private func expectedMountIsStillPresent(
+        deviceIdentifier: String,
+        mountPoint: String
+    ) throws -> Bool {
+        guard let fingerprint = scanner.mountedFingerprint(at: mountPoint) else {
+            return false
+        }
+        guard fingerprintMatchesVolume(
+            fingerprint,
+            deviceIdentifier: deviceIdentifier,
+            mountPoint: mountPoint
+        ) else {
+            throw AppError(message: "A different filesystem is mounted at \(mountPoint) while confirming \(deviceIdentifier) unmounted")
+        }
+        return true
+    }
+
+    private func invalidateMountObservationCache() {
+        mountObservationCache.removeAll(keepingCapacity: true)
+    }
+
+    private func observeMountPoint(
+        _ mountPoint: String,
+        deviceIdentifier: String
+    ) -> MountObservation {
+        let key = MountObservationKey(
+            mountPoint: mountPoint,
+            deviceIdentifier: deviceIdentifier
+        )
+        if let cached = mountObservationCache[key] {
+            return cached
+        }
+
+        let mountedObservation = scanner.mountedObservation(at: mountPoint)
+        let fingerprint = mountedObservation.fingerprint
+        let fingerprintIsAtMountPoint = fingerprint?.target == (mountPoint as NSString).standardizingPath
+        let exists = usesDefaultMountPathExistsProbe
+            ? (fingerprintIsAtMountPoint || mountPathExists(mountPoint))
+            : mountPathExists(mountPoint)
+        let managedMountIsActive: Bool
+        if usesDefaultManagedMountPointIsActiveProbe, fingerprintIsAtMountPoint {
+            // DiskScanner's combined observation already came from statfs and
+            // verified that this path is a mounted filesystem. Avoid a second
+            // statfs call on the healthy reconciliation path.
+            managedMountIsActive = true
+        } else {
+            managedMountIsActive = managedMountPointIsActive(mountPoint)
+        }
+        let mountedSource = mountedObservation.source
+        let normalizedDevice = deviceIdentifier.hasPrefix("/dev/")
+            ? String(deviceIdentifier.dropFirst("/dev/".count))
+            : deviceIdentifier
+        let isActiveForDevice = managedMountIsActive
+            && (mountedSource == "/dev/\(normalizedDevice)"
+                || mountedSource == "/dev/r\(normalizedDevice)")
+        let observation = MountObservation(
+            exists: exists,
+            isActiveForDevice: isActiveForDevice,
+            unavailable: fingerprint == nil && mountedSource == nil && mountedObservation.isWritable == nil,
+            fingerprint: fingerprint
+        )
+        mountObservationCache[key] = observation
+        return observation
+    }
+
+    private struct MountObservationKey: Hashable {
+        let mountPoint: String
+        let deviceIdentifier: String
+    }
+
+    private struct MountObservation {
+        let exists: Bool
+        let isActiveForDevice: Bool
+        let unavailable: Bool
+        let fingerprint: MountedFilesystemFingerprint?
+    }
+}
+
+private extension ManagedVolumeState {
+    func transition(mountPoint: String? = nil, mode: VolumeMode, reason: String) -> ManagedVolumeState {
+        ManagedVolumeState(
+            deviceIdentifier: deviceIdentifier, stableIdentity: stableIdentity,
+            parentWholeDisk: parentWholeDisk, parentWholeDiskName: parentWholeDiskName,
+            volumeName: volumeName, mountPoint: mountPoint ?? self.mountPoint, isExternal: isExternal,
+            mode: mode, reason: reason, lastTransitionAt: Date()
+        )
     }
 }

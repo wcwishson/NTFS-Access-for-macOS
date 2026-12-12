@@ -1,10 +1,56 @@
 #!/bin/bash
-set -euo pipefail
+set -Eeuo pipefail
 
-TARGET_ROOT="${3:-/}"
-if [ -z "$TARGET_ROOT" ]; then
-  TARGET_ROOT="/"
-fi
+PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH
+
+RAW_TARGET_ROOT="${3:-/}"
+[ -n "$RAW_TARGET_ROOT" ] || RAW_TARGET_ROOT="/"
+
+canonical_target_root() {
+  local raw="$1"
+  local current="/"
+  local component=""
+  local canonical=""
+  local -a components=()
+
+  [[ "$raw" == /* ]] || {
+    echo "Error: alternate install root must be an absolute path: $raw" >&2
+    return 1
+  }
+  case "/${raw#/}/" in
+    *"/../"* | *"/./"*)
+      echo "Error: alternate install root contains a traversal component: $raw" >&2
+      return 1
+      ;;
+  esac
+  while [ "$raw" != "/" ] && [[ "$raw" == */ ]]; do
+    raw="${raw%/}"
+  done
+  if [ "$raw" != "/" ]; then
+    IFS='/' read -r -a components <<< "${raw#/}"
+    for component in "${components[@]}"; do
+      [ -n "$component" ] || continue
+      current="${current%/}/$component"
+      if [ -L "$current" ]; then
+        echo "Error: refusing a symlinked alternate install root ancestor: $current" >&2
+        return 1
+      fi
+      [ -d "$current" ] || {
+        echo "Error: alternate install root ancestor is unavailable: $current" >&2
+        return 1
+      }
+    done
+  fi
+  canonical="$(cd "$raw" && /bin/pwd -P)" || return 1
+  [ -n "$canonical" ] && [ -d "$canonical" ] && [ ! -L "$canonical" ] || {
+    echo "Error: alternate install root is unavailable or unsafe: $raw" >&2
+    return 1
+  }
+  printf '%s\n' "$canonical"
+}
+
+TARGET_ROOT="$(canonical_target_root "$RAW_TARGET_ROOT")"
 
 target_path() {
   local path="$1"
@@ -15,73 +61,1008 @@ target_path() {
   fi
 }
 
-stop_existing_menu_app() {
-  local menu_binary="/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp"
-  local pid=""
-  while IFS= read -r pid; do
-    [ -n "$pid" ] || continue
-    /bin/kill "$pid" >/dev/null 2>&1 || true
-  done < <(/usr/bin/pgrep -f "$menu_binary" 2>/dev/null || true)
-}
-
-prepare_livejob_directory() {
-  local path="$1"
-  local mode="$2"
-
-  if [ -L "$path" ]; then
-    rm -f "$path" || true
-  fi
-  mkdir -p "$path"
-  chown root:wheel "$path" 2>/dev/null || true
-  chmod "$mode" "$path" 2>/dev/null || true
-}
-
 DAEMON_PLIST="$(target_path "/Library/LaunchDaemons/com.ntfsaccess.mountd.plist")"
 LIVEJOB_PLIST="$(target_path "/Library/LaunchDaemons/com.ntfsaccess.livejob.plist")"
+LIVEJOB_RUNNER="$(target_path "/Library/Application Support/NTFSAccess/live_job_runner.sh")"
 AGENT_PLIST="$(target_path "/Library/LaunchAgents/com.ntfsaccess.menu.plist")"
 APP_PATH="$(target_path "/Applications/NTFS Access.app")"
 APP_SUPPORT="$(target_path "/Library/Application Support/NTFSAccess")"
+UNINSTALL_PATH="$APP_SUPPORT/uninstall.sh"
+SCRIPT_DIRECTORY="$(cd "$(/usr/bin/dirname "$0")" && /bin/pwd -P)"
+RECOVERY_UNINSTALLER="$SCRIPT_DIRECTORY/uninstall.sh"
+LEGACY_MOUNTD_PATH="$APP_SUPPORT/mountd"
+LIVE_TESTS_ROOT="$APP_SUPPORT/live-tests"
+LIVE_TESTS_SCRIPTS_ROOT="$LIVE_TESTS_ROOT/scripts"
+LEGACY_LIVE_TEST_SCRIPTS=(
+  "$LIVE_TESTS_SCRIPTS_ROOT/live_multi_device_admin_batch.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/live_ntfs_downloads_copy_probe.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/live_ntfs_filename_matrix.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/live_ntfs_filesystem_soak.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/live_ntfs_finder_metadata_probe.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/live_ntfs_finder_workflow_probe.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/live_ntfs_format_matrix_probe.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/live_ntfs_full_validation.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/live_ntfs_guided_sleep_wake.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/live_ntfs_guided_unplug_replug.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/live_ntfs_metadata_package_matrix.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/live_ntfs_multi_volume_flow.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/live_ntfs_overnight_stress.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/live_ntfs_performance_probe.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/live_ntfs_remount_churn.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/live_ntfs_special_feature_probe.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/run_live_apfs_restore_guard.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/run_live_deadline_guarded_stress.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/run_live_multi_device_admin_batch.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/run_live_two_physical_admin_setup.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/run_live_two_physical_user_stress.sh"
+  "$LIVE_TESTS_SCRIPTS_ROOT/run_live_user_validation_batch.sh"
+)
 FILESYSTEM_BUNDLE="$(target_path "/Library/Filesystems/ntfsaccess.fs")"
 TOOLCHAIN_ROOT="$(target_path "/Library/NTFSAccess")"
-LIVEJOB_STAGE="$(target_path "/Users/Shared/NTFSAccessLiveBatch")"
+PRIVILEGED_RUNTIME="$TOOLCHAIN_ROOT/PrivilegedRuntime"
+PRIVILEGED_EXECUTABLE="$PRIVILEGED_RUNTIME/Contents/MacOS/NTFSMenuApp"
+LEGACY_EXECUTABLE="$APP_PATH/Contents/MacOS/NTFSMenuApp"
+NEWFS_PATH="$(target_path "/usr/local/bin/newfs_ntfsaccess")"
+CLI_PATH="$(target_path "/usr/local/bin/ntfsaccessctl")"
+LIVEJOB_LOG="$(target_path "/var/log/ntfsaccess-livejob.log")"
+ROLLBACK_ROOT="$APP_SUPPORT/upgrade-rollback"
+ROLLBACK_RUNTIME="$ROLLBACK_ROOT/PreviousRuntime"
+ROLLBACK_EXECUTABLE="$ROLLBACK_RUNTIME/Contents/MacOS/NTFSMenuApp"
+ROLLBACK_PLIST="$ROLLBACK_ROOT/com.ntfsaccess.mountd.plist"
+ROLLBACK_ORIGINAL_PLIST="$ROLLBACK_ROOT/PreviousDaemonPlist"
+ROLLBACK_SERVICE_MARKER="$ROLLBACK_ROOT/service-was-running"
+ROLLBACK_AGENT_MARKER="$ROLLBACK_ROOT/agent-was-running"
+ROLLBACK_VERSION="$ROLLBACK_ROOT/transaction-version"
+ROLLBACK_ABSENT="$ROLLBACK_ROOT/absent"
+ROLLBACK_APP="$ROLLBACK_ROOT/PreviousApp"
+ROLLBACK_FILESYSTEM="$ROLLBACK_ROOT/PreviousFilesystem"
+ROLLBACK_TOOLCHAIN="$ROLLBACK_ROOT/PreviousToolchain"
+ROLLBACK_NEWFS="$ROLLBACK_ROOT/PreviousNewfs"
+ROLLBACK_CLI="$ROLLBACK_ROOT/PreviousCLI"
+ROLLBACK_AGENT="$ROLLBACK_ROOT/PreviousAgentPlist"
+ROLLBACK_UNINSTALL="$ROLLBACK_ROOT/PreviousUninstall"
+ROLLBACK_SERVICE_DISABLED="$ROLLBACK_ROOT/service-was-disabled"
+ROLLBACK_AGENT_DISABLED="$ROLLBACK_ROOT/agent-was-disabled"
+UPGRADE_TRANSACTION_ROOT="$APP_SUPPORT/upgrade-transaction"
+UPGRADE_TRANSACTION_STATE="$UPGRADE_TRANSACTION_ROOT/state"
+UPGRADE_TRANSACTION_VERSION="$UPGRADE_TRANSACTION_ROOT/version"
+UNINSTALL_TRANSACTION_ROOT="$APP_SUPPORT/uninstall-transaction"
+LAUNCHCTL_OUTPUT=""
+TRANSACTION_RECOVERY_ARMED=0
+TRANSACTION_COMMITTED=0
+INSTALL_RECOVERY_IN_PROGRESS=0
+RESTORE_STAGES=()
+FAILED_CANDIDATES=()
+RESTORE_DESTINATIONS=()
+RESTORE_PRESENT=()
+SWAPPED_COUNT=0
 
-repair_privacy_sensitive_install_paths() {
-  if [ -d "$APP_PATH" ]; then
-    chown -R root:wheel "$APP_PATH" || true
-    chmod -R a+rX "$APP_PATH" || true
-    find "$APP_PATH/Contents/MacOS" -type f -maxdepth 1 -exec chmod 755 {} + 2>/dev/null || true
-    xattr -cr "$APP_PATH" 2>/dev/null || true
+cleanup_transaction_temps() {
+  local path=""
+  if [ "${#RESTORE_STAGES[@]}" -gt 0 ]; then
+    for path in "${RESTORE_STAGES[@]}"; do
+      [ -n "$path" ] || continue
+      case "$path" in
+        */.ntfsaccess-restore-*)
+          [ ! -e "$path" ] && [ ! -L "$path" ] || /bin/rm -rf "$path"
+          ;;
+      esac
+    done
   fi
+  if [ "${#FAILED_CANDIDATES[@]}" -gt 0 ]; then
+    for path in "${FAILED_CANDIDATES[@]}"; do
+      [ -n "$path" ] || continue
+      case "$path" in
+        */.ntfsaccess-candidate-*)
+          [ ! -e "$path" ] && [ ! -L "$path" ] || /bin/rm -rf "$path"
+          ;;
+      esac
+    done
+  fi
+}
+trap cleanup_transaction_temps EXIT
 
-  if [ -d "$FILESYSTEM_BUNDLE" ]; then
-    chown -R root:wheel "$FILESYSTEM_BUNDLE" || true
-    chmod -R a+rX "$FILESYSTEM_BUNDLE" || true
-    xattr -cr "$FILESYSTEM_BUNDLE" 2>/dev/null || true
-  fi
+path_has_acl() {
+  local path="$1"
+  local output=""
+  local line_count=""
 
-  if [ -d "$TOOLCHAIN_ROOT" ]; then
-    chown -R root:wheel "$TOOLCHAIN_ROOT" || true
-    chmod -R a+rX "$TOOLCHAIN_ROOT" || true
-    xattr -cr "$TOOLCHAIN_ROOT" 2>/dev/null || true
+  if ! output="$(/bin/ls -lde "$path" 2>/dev/null)"; then
+    return 2
   fi
+  if ! line_count="$(/usr/bin/awk 'END { print NR }' <<< "$output")"; then
+    return 2
+  fi
+  [ "$line_count" -gt 1 ] && return 0
+  return 1
+}
 
-  if [ -f "$DAEMON_PLIST" ]; then
-    chown root:wheel "$DAEMON_PLIST" || true
-    chmod 644 "$DAEMON_PLIST" || true
-    xattr -c "$DAEMON_PLIST" 2>/dev/null || true
+path_has_no_acl() {
+  local status=0
+  if path_has_acl "$1"; then
+    return 1
+  else
+    status=$?
   fi
+  if [ "$status" -eq 2 ]; then
+    echo "Error: ACL state cannot be inspected: $1" >&2
+  fi
+  [ "$status" -eq 1 ]
+}
 
-  if [ -f "$LIVEJOB_PLIST" ]; then
-    chown root:wheel "$LIVEJOB_PLIST" || true
-    chmod 644 "$LIVEJOB_PLIST" || true
-    xattr -c "$LIVEJOB_PLIST" 2>/dev/null || true
-  fi
+durably_sync_paths() {
+  [ "$#" -gt 0 ] || return 0
+  [ -x /usr/bin/perl ] || {
+    echo "Error: /usr/bin/perl is required to durably record installer recovery state." >&2
+    return 1
+  }
+  /usr/bin/perl -MIO::Handle -MFcntl=O_RDONLY -e '
+    for my $path (@ARGV) {
+      sysopen(my $handle, $path, O_RDONLY) or die "open $path: $!\n";
+      $handle->sync or die "fsync $path: $!\n";
+    }
+  ' "$@"
+}
 
-  if [ -f "$AGENT_PLIST" ]; then
-    chown root:wheel "$AGENT_PLIST" || true
-    chmod 644 "$AGENT_PLIST" || true
-    xattr -c "$AGENT_PLIST" 2>/dev/null || true
+trusted_packaged_recovery_uninstaller() {
+  local path="$1"
+  local current=""
+  local metadata=""
+  local owner=""
+  local group=""
+  local mode=""
+
+  [ -x "$path" ] && [ -f "$path" ] && [ ! -L "$path" ] || return 1
+  current="$path"
+  while [ -n "$current" ] && [ "$current" != "/" ]; do
+    [ ! -L "$current" ] || return 1
+    if [ "$current" != "$path" ]; then
+      [ -d "$current" ] || return 1
+    fi
+    metadata="$(/usr/bin/stat -f '%u:%g:%Lp' "$current" 2>/dev/null)" || return 1
+    IFS=':' read -r owner group mode <<< "$metadata"
+    [ "$owner" = "0" ] && [ "$group" = "0" ] && [[ "$mode" =~ ^[0-7]+$ ]] || return 1
+    if (( (8#$mode & 0022) != 0 )); then
+      [ "$current" = "/private/tmp" ] && [ "$mode" = "1777" ] || return 1
+    fi
+    path_has_no_acl "$current" || return 1
+    current="$(/usr/bin/dirname "$current")"
+  done
+}
+
+launchctl_service_state() {
+  local target="$1"
+  local output=""
+
+  if output="$(/bin/launchctl print "$target" 2>&1)"; then
+    LAUNCHCTL_OUTPUT="$output"
+    return 0
   fi
+  LAUNCHCTL_OUTPUT="$output"
+  if [[ "$output" == *"Could not find service"* ]] \
+      || [[ "$output" == *"No such process"* ]] \
+      || [[ "$output" == *"service not found"* ]]; then
+    return 1
+  fi
+  echo "Error: launchd state cannot be inspected for $target: ${output:-unknown launchctl error}" >&2
+  return 2
+}
+
+launchd_disabled_state() {
+  local domain="$1"
+  local label="$2"
+  local output=""
+
+  if ! output="$(/bin/launchctl print-disabled "$domain" 2>&1)"; then
+    echo "Error: launchd disabled state cannot be inspected for $domain/$label: ${output:-unknown launchctl error}" >&2
+    return 2
+  fi
+  if /usr/bin/grep -F '"'$label'" => disabled' <<< "$output" >/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+apply_launchd_disabled_state() {
+  local domain="$1"
+  local label="$2"
+  local marker="$3"
+  local disabled=0
+
+  if [ -e "$marker" ] || [ -L "$marker" ]; then
+    validate_snapshot_file "$marker" 644 || return 1
+    disabled="$(<"$marker")"
+    [ "$disabled" = "0" ] || [ "$disabled" = "1" ] || return 1
+  fi
+  if [ "$disabled" = "1" ]; then
+    /bin/launchctl disable "$domain/$label"
+  else
+    /bin/launchctl enable "$domain/$label"
+  fi
+}
+
+recorded_launchd_disabled_state() {
+  local marker="$1"
+  local disabled=0
+
+  if [ -e "$marker" ] || [ -L "$marker" ]; then
+    validate_snapshot_file "$marker" 644 || return 1
+    disabled="$(<"$marker")"
+    [ "$disabled" = "0" ] || [ "$disabled" = "1" ] || return 1
+  fi
+  printf '%s\n' "$disabled"
+}
+
+PROCESS_COMM=""
+PROCESS_COMMAND=""
+PROCESS_START_ID=""
+
+inspect_process() {
+  local pid="$1"
+  local start_before=""
+  local start_after=""
+  PROCESS_COMM=""
+  PROCESS_COMMAND=""
+  PROCESS_START_ID=""
+  if ! start_before="$(/bin/ps -p "$pid" -o lstart= 2>/dev/null)"; then
+    if /bin/kill -0 "$pid" 2>/dev/null; then
+      echo "Error: process $pid exists but its start identity cannot be inspected." >&2
+      return 1
+    fi
+    return 2
+  fi
+  if ! PROCESS_COMM="$(/bin/ps -p "$pid" -o comm= 2>/dev/null)"; then
+    if /bin/kill -0 "$pid" 2>/dev/null; then
+      echo "Error: process $pid exists but its executable cannot be inspected." >&2
+      return 1
+    fi
+    return 2
+  fi
+  if ! PROCESS_COMMAND="$(/bin/ps -p "$pid" -o command= 2>/dev/null)"; then
+    if /bin/kill -0 "$pid" 2>/dev/null; then
+      echo "Error: process $pid exists but its arguments cannot be inspected." >&2
+      return 1
+    fi
+    return 2
+  fi
+  if ! start_after="$(/bin/ps -p "$pid" -o lstart= 2>/dev/null)"; then
+    if /bin/kill -0 "$pid" 2>/dev/null; then
+      echo "Error: process $pid exists but its start identity cannot be revalidated." >&2
+      return 1
+    fi
+    return 2
+  fi
+  start_before="${start_before#"${start_before%%[![:space:]]*}"}"
+  start_before="${start_before%"${start_before##*[![:space:]]}"}"
+  start_after="${start_after#"${start_after%%[![:space:]]*}"}"
+  start_after="${start_after%"${start_after##*[![:space:]]}"}"
+  PROCESS_COMM="${PROCESS_COMM#"${PROCESS_COMM%%[![:space:]]*}"}"
+  PROCESS_COMMAND="${PROCESS_COMMAND#"${PROCESS_COMMAND%%[![:space:]]*}"}"
+  [ -n "$start_before" ] && [ "$start_before" = "$start_after" ] \
+    && [ -n "$PROCESS_COMM" ] && [ -n "$PROCESS_COMMAND" ] || return 2
+  PROCESS_START_ID="$start_after"
+}
+
+signal_process_if_unchanged() {
+  local signal="$1"
+  local pid="$2"
+  local expected_start="$3"
+  local status=0
+
+  if inspect_process "$pid"; then
+    :
+  else
+    status=$?
+    [ "$status" -eq 2 ] && return 0
+    return "$status"
+  fi
+  [ "$PROCESS_START_ID" = "$expected_start" ] || return 0
+  if /bin/kill "-$signal" "$pid" >/dev/null 2>&1; then
+    return 0
+  fi
+  if inspect_process "$pid"; then
+    if [ "$PROCESS_START_ID" = "$expected_start" ]; then
+      echo "Error: unable to signal verified process $pid." >&2
+      return 1
+    fi
+  else
+    status=$?
+    [ "$status" -eq 2 ] || return "$status"
+  fi
+  return 0
+}
+
+wait_for_exact_processes_exit() {
+  local expected_executable="$1"
+  local seconds="$2"
+  shift 2
+  local waited=0
+  local process_spec=""
+  local pid=""
+  local expected_start=""
+  local executable=""
+  local live=0
+  local status=0
+
+  while [ "$waited" -lt "$seconds" ]; do
+    live=0
+    for process_spec in "$@"; do
+      IFS=$'\t' read -r pid expected_start <<< "$process_spec"
+      if inspect_process "$pid"; then
+        executable="$PROCESS_COMM"
+        [ "$PROCESS_START_ID" = "$expected_start" ] \
+          && [ "$executable" = "$expected_executable" ] && live=1
+      else
+        status=$?
+        [ "$status" -eq 2 ] || return 1
+      fi
+    done
+    [ "$live" -eq 0 ] && return 0
+    /bin/sleep 1
+    waited=$((waited + 1))
+  done
+  return 1
+}
+
+stop_existing_menu_app() {
+  local menu_binary="/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp"
+  local output=""
+  local pid=""
+  local executable=""
+  local status=0
+  local -a menu_pids=()
+  local process_spec=""
+  local expected_start=""
+  local -a verified_processes=()
+
+  if ! output="$(/bin/ps -axo pid=)"; then
+    echo "Error: process state cannot be inspected before daemon bootstrap." >&2
+    return 1
+  fi
+  while IFS= read -r pid; do
+    pid="${pid//[[:space:]]/}"
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    if inspect_process "$pid"; then
+      executable="$PROCESS_COMM"
+    else
+      status=$?
+      [ "$status" -eq 2 ] && continue
+      return "$status"
+    fi
+    [ "$executable" = "$menu_binary" ] || continue
+    menu_pids+=("$pid")
+  done <<< "$output"
+
+  if [ "${#menu_pids[@]}" -gt 0 ]; then
+    for pid in "${menu_pids[@]}"; do
+      if inspect_process "$pid"; then
+        executable="$PROCESS_COMM"
+      else
+        status=$?
+        [ "$status" -eq 2 ] && continue
+        return "$status"
+      fi
+      [ "$executable" = "$menu_binary" ] \
+        && verified_processes+=("$pid"$'\t'"$PROCESS_START_ID")
+    done
+  fi
+  [ "${#verified_processes[@]}" -gt 0 ] || return 0
+  for process_spec in "${verified_processes[@]}"; do
+    IFS=$'\t' read -r pid expected_start <<< "$process_spec"
+    signal_process_if_unchanged TERM "$pid" "$expected_start" || return 1
+  done
+  if ! wait_for_exact_processes_exit "$menu_binary" 10 "${verified_processes[@]}"; then
+    for process_spec in "${verified_processes[@]}"; do
+      IFS=$'\t' read -r pid expected_start <<< "$process_spec"
+      signal_process_if_unchanged KILL "$pid" "$expected_start" || return 1
+    done
+    wait_for_exact_processes_exit "$menu_binary" 5 "${verified_processes[@]}" || {
+      echo "Error: NTFS Access menu process survived bounded termination." >&2
+      return 1
+    }
+  fi
+}
+
+repair_directory() {
+  local path="$1"
+  local description="$2"
+  [ -d "$path" ] && [ ! -L "$path" ] || {
+    echo "Error: missing or unsafe $description directory: $path" >&2
+    return 1
+  }
+  /usr/sbin/chown root:wheel "$path"
+  /bin/chmod 755 "$path"
+}
+
+repair_file_mode() {
+  local path="$1"
+  local mode="$2"
+  local description="$3"
+  local symlink_root="${4:-}"
+  if [ -L "$path" ]; then
+    [ -n "$symlink_root" ] && managed_symlink_is_allowed "$symlink_root" "$path" || {
+      echo "Error: missing or unsafe $description: $path" >&2
+      return 1
+    }
+    return 0
+  fi
+  [ -f "$path" ] && [ ! -L "$path" ] || {
+    echo "Error: missing or unsafe $description: $path" >&2
+    return 1
+  }
+  /usr/sbin/chown root:wheel "$path"
+  /bin/chmod "$mode" "$path"
+  /usr/bin/xattr -c "$path"
+}
+
+managed_symlink_is_allowed() {
+  local root="$1"
+  local path="$2"
+  local target=""
+
+  case "${path#"$root"/}" in
+    Contents/Library/NTFSAccess/toolchain/lib/libntfs-3g.dylib | \
+    toolchain/lib/libntfs-3g.dylib)
+      target="$(/usr/bin/readlink "$path" 2>/dev/null)" || return 1
+      [ "$target" = "libntfs-3g.89.dylib" ]
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+validate_payload_tree_for_repair() {
+  local root="$1"
+  local description="$2"
+  local manifest=""
+  local path=""
+  local metadata=""
+  local owner=""
+  local group=""
+  local mode=""
+
+  [ -d "$root" ] && [ ! -L "$root" ] || {
+    echo "Error: missing or unsafe $description path: $root" >&2
+    return 1
+  }
+  manifest="$(/usr/bin/mktemp /tmp/ntfsaccess-postinstall-preflight.XXXXXX)"
+  if ! /usr/bin/find -x "$root" -print0 > "$manifest"; then
+    /bin/rm -f "$manifest"
+    echo "Error: unable to inspect $description payload under $root" >&2
+    return 1
+  fi
+  while IFS= read -r -d '' path; do
+    if [ -L "$path" ]; then
+      managed_symlink_is_allowed "$root" "$path" || {
+        /bin/rm -f "$manifest"
+        echo "Error: refusing an unrecognized symlink in $description: $path" >&2
+        return 1
+      }
+      continue
+    fi
+    if [ ! -d "$path" ] && [ ! -f "$path" ]; then
+      /bin/rm -f "$manifest"
+      echo "Error: refusing unexpected payload entry in $description: $path" >&2
+      return 1
+    fi
+    metadata="$(/usr/bin/stat -f '%u:%g:%Lp' "$path" 2>/dev/null)" || {
+      /bin/rm -f "$manifest"
+      return 1
+    }
+    IFS=':' read -r owner group mode <<< "$metadata"
+    if [ "$owner" != "0" ] || [ "$group" != "0" ] || [[ ! "$mode" =~ ^[0-7]+$ ]] \
+        || (( (8#$mode & 0022) != 0 )) || ! path_has_no_acl "$path"; then
+      /bin/rm -f "$manifest"
+      echo "Error: refusing untrusted ownership or writable metadata in $description: $path" >&2
+      return 1
+    fi
+  done < "$manifest"
+  /bin/rm -f "$manifest"
+}
+
+repair_payload_tree() {
+  local root="$1"
+  local description="$2"
+  validate_payload_tree_for_repair "$root" "$description"
+  /usr/bin/find -x "$root" -type d -exec /bin/chmod 755 {} +
+  /usr/bin/find -x "$root" -type f -exec /bin/chmod 644 {} +
+  /usr/bin/xattr -cr "$root"
+}
+
+verify_identical_executable() {
+  local authenticated="$1"
+  local installed_copy="$2"
+  local description="$3"
+
+  [ -f "$authenticated" ] && [ ! -L "$authenticated" ] \
+    && [ -f "$installed_copy" ] && [ ! -L "$installed_copy" ] || {
+      echo "Error: missing or unsafe $description executable copy." >&2
+      return 1
+    }
+  if ! /usr/bin/cmp -s "$authenticated" "$installed_copy"; then
+    echo "Error: $description does not match the authenticated application executable." >&2
+    return 1
+  fi
+}
+
+verify_authenticated_executable_copies() {
+  verify_identical_executable \
+    "$APP_PATH/Contents/MacOS/NTFSMenuApp" \
+    "$PRIVILEGED_RUNTIME/Contents/MacOS/NTFSMenuApp" \
+    "protected runtime"
+  verify_identical_executable \
+    "$APP_PATH/Contents/MacOS/ntfsaccessctl" \
+    "$PRIVILEGED_RUNTIME/Contents/MacOS/ntfsaccessctl" \
+    "protected control command"
+  verify_identical_executable \
+    "$APP_PATH/Contents/MacOS/ntfsaccessctl" \
+    "$CLI_PATH" \
+    "installed control command"
+  verify_identical_executable \
+    "$APP_PATH/Contents/MacOS/newfs_ntfsaccess" \
+    "$PRIVILEGED_RUNTIME/Contents/MacOS/newfs_ntfsaccess" \
+    "protected formatter"
+  verify_identical_executable \
+    "$APP_PATH/Contents/MacOS/newfs_ntfsaccess" \
+    "$NEWFS_PATH" \
+    "installed formatter command"
+  verify_identical_executable \
+    "$APP_PATH/Contents/MacOS/newfs_ntfsaccess" \
+    "$FILESYSTEM_BUNDLE/Contents/Resources/newfs_ntfsaccess" \
+    "filesystem-bundle formatter"
+}
+
+repair_privileged_install_paths() {
+  local path=""
+
+  /usr/bin/codesign --verify --deep --strict "$APP_PATH"
+  validate_payload_tree_for_repair "$APP_PATH" "application bundle"
+  validate_payload_tree_for_repair "$FILESYSTEM_BUNDLE" "filesystem bundle"
+  validate_payload_tree_for_repair "$TOOLCHAIN_ROOT" "managed toolchain"
+  /usr/bin/codesign --verify --deep --strict "$PRIVILEGED_RUNTIME"
+  verify_authenticated_executable_copies
+  repair_payload_tree "$APP_PATH" "application bundle"
+  repair_payload_tree "$FILESYSTEM_BUNDLE" "filesystem bundle"
+  repair_payload_tree "$TOOLCHAIN_ROOT" "managed toolchain"
+  repair_directory "$APP_SUPPORT" "application support"
+
+  for path in \
+    "$APP_PATH"/Contents/MacOS/* \
+    "$PRIVILEGED_RUNTIME"/Contents/MacOS/*; do
+    [ -f "$path" ] || [ -L "$path" ] || continue
+    case "$path" in
+      "$APP_PATH"/*) repair_file_mode "$path" 755 "application executable" "$APP_PATH" ;;
+      "$PRIVILEGED_RUNTIME"/*) repair_file_mode "$path" 755 "application executable" "$PRIVILEGED_RUNTIME" ;;
+      *) repair_file_mode "$path" 755 "application executable" ;;
+    esac
+  done
+  for path in \
+    "$APP_PATH"/Contents/Library/NTFSAccess/toolchain/bin/* \
+    "$APP_PATH"/Contents/Library/NTFSAccess/toolchain/sbin/* \
+    "$APP_PATH"/Contents/Library/NTFSAccess/toolchain/lib/*.dylib \
+    "$PRIVILEGED_RUNTIME"/Contents/Library/NTFSAccess/toolchain/bin/* \
+    "$PRIVILEGED_RUNTIME"/Contents/Library/NTFSAccess/toolchain/sbin/* \
+    "$PRIVILEGED_RUNTIME"/Contents/Library/NTFSAccess/toolchain/lib/*.dylib \
+    "$TOOLCHAIN_ROOT"/toolchain/bin/* \
+    "$TOOLCHAIN_ROOT"/toolchain/sbin/* \
+    "$TOOLCHAIN_ROOT"/toolchain/lib/*.dylib; do
+    [ -f "$path" ] || continue
+    case "$path" in
+      "$APP_PATH"/*) repair_file_mode "$path" 755 "managed toolchain payload" "$APP_PATH" ;;
+      "$PRIVILEGED_RUNTIME"/*) repair_file_mode "$path" 755 "managed toolchain payload" "$PRIVILEGED_RUNTIME" ;;
+      "$TOOLCHAIN_ROOT"/*) repair_file_mode "$path" 755 "managed toolchain payload" "$TOOLCHAIN_ROOT" ;;
+      *) repair_file_mode "$path" 755 "managed toolchain payload" ;;
+    esac
+  done
+
+  repair_file_mode "$FILESYSTEM_BUNDLE/Contents/Resources/mount_ntfsaccess" 755 "filesystem mount helper"
+  repair_file_mode "$FILESYSTEM_BUNDLE/Contents/Resources/ntfsaccess.util" 755 "filesystem utility"
+  repair_file_mode "$FILESYSTEM_BUNDLE/Contents/Resources/newfs_ntfsaccess" 755 "filesystem formatter"
+  repair_file_mode "$FILESYSTEM_BUNDLE/Contents/Info.plist" 644 "filesystem metadata"
+  repair_file_mode "$UNINSTALL_PATH" 755 "uninstaller"
+  repair_file_mode "$DAEMON_PLIST" 644 "mount daemon plist"
+  repair_file_mode "$AGENT_PLIST" 644 "menu agent plist"
+  repair_file_mode "$NEWFS_PATH" 755 "formatter command"
+  repair_file_mode "$CLI_PATH" 755 "control command"
+}
+
+intended_mode_for_path() {
+  local path="$1"
+  if [ -d "$path" ] && [ ! -L "$path" ]; then
+    printf '755\n'
+    return 0
+  fi
+  [ -f "$path" ] && [ ! -L "$path" ] || return 1
+
+  case "$path" in
+    "$APP_PATH"/Contents/MacOS/* | \
+    "$APP_PATH"/Contents/Library/NTFSAccess/toolchain/bin/* | \
+    "$APP_PATH"/Contents/Library/NTFSAccess/toolchain/sbin/* | \
+    "$APP_PATH"/Contents/Library/NTFSAccess/toolchain/lib/*.dylib | \
+    "$PRIVILEGED_RUNTIME"/Contents/MacOS/* | \
+    "$PRIVILEGED_RUNTIME"/Contents/Library/NTFSAccess/toolchain/bin/* | \
+    "$PRIVILEGED_RUNTIME"/Contents/Library/NTFSAccess/toolchain/sbin/* | \
+    "$PRIVILEGED_RUNTIME"/Contents/Library/NTFSAccess/toolchain/lib/*.dylib | \
+    "$FILESYSTEM_BUNDLE"/Contents/Resources/mount_ntfsaccess | \
+    "$FILESYSTEM_BUNDLE"/Contents/Resources/ntfsaccess.util | \
+    "$FILESYSTEM_BUNDLE"/Contents/Resources/newfs_ntfsaccess | \
+    "$TOOLCHAIN_ROOT"/toolchain/bin/* | \
+    "$TOOLCHAIN_ROOT"/toolchain/sbin/* | \
+    "$TOOLCHAIN_ROOT"/toolchain/lib/*.dylib)
+      printf '755\n'
+      ;;
+    *)
+      printf '644\n'
+      ;;
+  esac
+}
+
+verify_path_metadata() {
+  local path="$1"
+  local expected_mode="$2"
+  local metadata=""
+
+  [ -e "$path" ] && [ ! -L "$path" ] || return 1
+  metadata="$(/usr/bin/stat -f '%u:%g:%Lp' "$path" 2>/dev/null)" || return 1
+  [ "$metadata" = "0:0:$expected_mode" ] || return 1
+  path_has_no_acl "$path"
+}
+
+runtime_expected_mode() {
+  local root="$1"
+  local path="$2"
+  local relative=""
+
+  if [ -d "$path" ] && [ ! -L "$path" ]; then
+    printf '755\n'
+    return 0
+  fi
+  [ -f "$path" ] && [ ! -L "$path" ] || return 1
+  relative="${path#"$root"/}"
+  case "$relative" in
+    Contents/MacOS/* | \
+    Contents/Library/NTFSAccess/toolchain/bin/* | \
+    Contents/Library/NTFSAccess/toolchain/sbin/* | \
+    Contents/Library/NTFSAccess/toolchain/lib/*.dylib)
+      printf '755\n'
+      ;;
+    *)
+      printf '644\n'
+      ;;
+  esac
+}
+
+validate_runtime_bundle() {
+  local root="$1"
+  local manifest=""
+  local path=""
+  local expected_mode=""
+
+  [ -d "$root" ] && [ ! -L "$root" ] || return 1
+  manifest="$(/usr/bin/mktemp /tmp/ntfsaccess-postinstall-runtime.XXXXXX)"
+  if ! /usr/bin/find -x "$root" -print0 > "$manifest"; then
+    /bin/rm -f "$manifest"
+    return 1
+  fi
+  while IFS= read -r -d '' path; do
+    if [ -L "$path" ]; then
+      managed_symlink_is_allowed "$root" "$path" || {
+        /bin/rm -f "$manifest"
+        return 1
+      }
+      continue
+    fi
+    if ! expected_mode="$(runtime_expected_mode "$root" "$path")" \
+        || ! verify_path_metadata "$path" "$expected_mode" \
+        || ! path_has_no_acl "$path"; then
+      /bin/rm -f "$manifest"
+      return 1
+    fi
+  done < "$manifest"
+  /bin/rm -f "$manifest"
+  /usr/bin/codesign --verify --deep --strict "$root"
+}
+
+validate_daemon_plist() {
+  local path="$1"
+  local expected_executable="$2"
+
+  verify_path_metadata "$path" 644 || return 1
+  path_has_no_acl "$path" || return 1
+  /usr/bin/plutil -lint "$path" >/dev/null || return 1
+  [ "$(/usr/bin/plutil -extract Label raw -o - "$path")" = "com.ntfsaccess.mountd" ] || return 1
+  [ "$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "$path")" = "$expected_executable" ] || return 1
+  [ "$(/usr/bin/plutil -extract ProgramArguments.1 raw -o - "$path")" = "--mountd" ] || return 1
+  if /usr/bin/plutil -extract ProgramArguments.2 raw -o - "$path" >/dev/null 2>&1; then
+    return 1
+  fi
+  [ "$(/usr/bin/plutil -extract KeepAlive raw -o - "$path")" = "true" ] || return 1
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :MachServices:com.ntfsaccess.mountd' "$path" 2>/dev/null)" = "true" ] || return 1
+}
+
+validate_agent_plist() {
+  local path="$1"
+  validate_snapshot_file "$path" 644 || return 1
+  /usr/bin/plutil -lint "$path" >/dev/null || return 1
+  [ "$(/usr/bin/plutil -extract Label raw -o - "$path")" = "com.ntfsaccess.menu" ] || return 1
+  [ "$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "$path")" = "$LEGACY_EXECUTABLE" ] || return 1
+  if /usr/bin/plutil -extract ProgramArguments.1 raw -o - "$path" >/dev/null 2>&1; then
+    return 1
+  fi
+}
+
+verify_payload_tree() {
+  local root="$1"
+  local manifest=""
+  local path=""
+  local expected_mode=""
+
+  manifest="$(/usr/bin/mktemp /tmp/ntfsaccess-postinstall.XXXXXX)"
+  if ! /usr/bin/find -x "$root" -print0 > "$manifest"; then
+    /bin/rm -f "$manifest"
+    echo "Error: unable to enumerate privileged payload tree: $root" >&2
+    return 1
+  fi
+  while IFS= read -r -d '' path; do
+    if [ -L "$path" ]; then
+      managed_symlink_is_allowed "$root" "$path" || {
+        /bin/rm -f "$manifest"
+        echo "Error: privileged payload contains an unrecognized symlink at $path" >&2
+        return 1
+      }
+      continue
+    fi
+    if ! expected_mode="$(intended_mode_for_path "$path")" || ! verify_path_metadata "$path" "$expected_mode"; then
+      /bin/rm -f "$manifest"
+      echo "Error: privileged payload is not root:wheel with intended mode at $path" >&2
+      return 1
+    fi
+  done < "$manifest"
+  /bin/rm -f "$manifest"
+}
+
+require_path_metadata() {
+  local path="$1"
+  local expected_mode="$2"
+  if ! verify_path_metadata "$path" "$expected_mode"; then
+    echo "Error: privileged payload is not root:wheel mode $expected_mode at $path" >&2
+    return 1
+  fi
+}
+
+verify_privileged_installation() {
+  verify_payload_tree "$APP_PATH"
+  verify_payload_tree "$FILESYSTEM_BUNDLE"
+  verify_payload_tree "$TOOLCHAIN_ROOT"
+  require_path_metadata "$APP_SUPPORT" 755
+  require_path_metadata "$UNINSTALL_PATH" 755
+  require_path_metadata "$DAEMON_PLIST" 644
+  require_path_metadata "$AGENT_PLIST" 644
+  require_path_metadata "$NEWFS_PATH" 755
+  require_path_metadata "$CLI_PATH" 755
+  /usr/bin/codesign --verify --deep --strict "$APP_PATH"
+  validate_runtime_bundle "$PRIVILEGED_RUNTIME"
+  validate_daemon_plist "$DAEMON_PLIST" "$PRIVILEGED_EXECUTABLE"
+  validate_agent_plist "$AGENT_PLIST"
+  verify_authenticated_executable_copies
+}
+
+snapshot_symlink_is_allowed() {
+  local root="$1"
+  local path="$2"
+  local kind="$3"
+  local target=""
+  case "$kind:${path#"$root"/}" in
+    app:Contents/Library/NTFSAccess/toolchain/lib/libntfs-3g.dylib | \
+    toolchain:toolchain/lib/libntfs-3g.dylib)
+      target="$(/usr/bin/readlink "$path" 2>/dev/null)" || return 1
+      [ "$target" = "libntfs-3g.89.dylib" ]
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+snapshot_expected_mode() {
+  local root="$1"
+  local path="$2"
+  local kind="$3"
+  local relative="${path#"$root"/}"
+  if [ -d "$path" ] && [ ! -L "$path" ]; then
+    printf '755\n'
+    return 0
+  fi
+  [ -f "$path" ] && [ ! -L "$path" ] || return 1
+  case "$kind:$relative" in
+    app:Contents/MacOS/* | \
+    app:Contents/Library/NTFSAccess/toolchain/bin/* | \
+    app:Contents/Library/NTFSAccess/toolchain/sbin/* | \
+    app:Contents/Library/NTFSAccess/toolchain/lib/*.dylib | \
+    filesystem:Contents/Resources/mount_ntfsaccess | \
+    filesystem:Contents/Resources/ntfsaccess.util | \
+    filesystem:Contents/Resources/newfs_ntfsaccess | \
+    toolchain:toolchain/bin/* | \
+    toolchain:toolchain/sbin/* | \
+    toolchain:toolchain/lib/*.dylib | \
+    toolchain:PrivilegedRuntime/Contents/MacOS/* | \
+    toolchain:PrivilegedRuntime/Contents/Library/NTFSAccess/toolchain/bin/* | \
+    toolchain:PrivilegedRuntime/Contents/Library/NTFSAccess/toolchain/sbin/* | \
+    toolchain:PrivilegedRuntime/Contents/Library/NTFSAccess/toolchain/lib/*.dylib)
+      printf '755\n'
+      ;;
+    *) printf '644\n' ;;
+  esac
+}
+
+validate_snapshot_tree() {
+  local root="$1"
+  local kind="$2"
+  local manifest=""
+  local path=""
+  local expected_mode=""
+  [ -d "$root" ] && [ ! -L "$root" ] || return 1
+  manifest="$(/usr/bin/mktemp /tmp/ntfsaccess-postinstall-snapshot.XXXXXX)"
+  /usr/bin/find -x "$root" -print0 > "$manifest" || {
+    /bin/rm -f "$manifest"
+    return 1
+  }
+  while IFS= read -r -d '' path; do
+    if [ -L "$path" ]; then
+      snapshot_symlink_is_allowed "$root" "$path" "$kind" || {
+        /bin/rm -f "$manifest"
+        return 1
+      }
+      continue
+    fi
+    expected_mode="$(snapshot_expected_mode "$root" "$path" "$kind")" || {
+      /bin/rm -f "$manifest"
+      return 1
+    }
+    if ! verify_path_metadata "$path" "$expected_mode" || ! path_has_no_acl "$path"; then
+      /bin/rm -f "$manifest"
+      return 1
+    fi
+  done < "$manifest"
+  /bin/rm -f "$manifest"
+  [ "$kind" != "app" ] || /usr/bin/codesign --verify --deep --strict "$root"
+}
+
+validate_snapshot_file() {
+  local path="$1"
+  local mode="$2"
+  [ -f "$path" ] && [ ! -L "$path" ] \
+    && verify_path_metadata "$path" "$mode" \
+    && path_has_no_acl "$path"
+}
+
+snapshot_entry_is_absent() {
+  local key="$1"
+  local payload="$2"
+  [ ! -e "$payload" ] && [ ! -L "$payload" ] \
+    && validate_snapshot_file "$ROLLBACK_ABSENT/$key" 644
+}
+
+validate_snapshot_directory_entry() {
+  local key="$1"
+  local payload="$2"
+  local kind="$3"
+  if [ -e "$payload" ] || [ -L "$payload" ]; then
+    [ ! -e "$ROLLBACK_ABSENT/$key" ] && [ ! -L "$ROLLBACK_ABSENT/$key" ] \
+      && validate_snapshot_tree "$payload" "$kind"
+  else
+    snapshot_entry_is_absent "$key" "$payload"
+  fi
+}
+
+validate_snapshot_file_entry() {
+  local key="$1"
+  local payload="$2"
+  local mode="$3"
+  if [ -e "$payload" ] || [ -L "$payload" ]; then
+    [ ! -e "$ROLLBACK_ABSENT/$key" ] && [ ! -L "$ROLLBACK_ABSENT/$key" ] \
+      && validate_snapshot_file "$payload" "$mode"
+  else
+    snapshot_entry_is_absent "$key" "$payload"
+  fi
+}
+
+validate_rollback_snapshot() {
+  local previous_executable=""
+  local marker_value=""
+  [ "$ROLLBACK_ROOT" = "$APP_SUPPORT/upgrade-rollback" ] || return 1
+  verify_path_metadata "$ROLLBACK_ROOT" 755 || return 1
+  path_has_no_acl "$ROLLBACK_ROOT" || return 1
+  validate_snapshot_file "$ROLLBACK_VERSION" 644 || return 1
+  [ "$(<"$ROLLBACK_VERSION")" = "2" ] || [ "$(<"$ROLLBACK_VERSION")" = "3" ] || return 1
+  verify_path_metadata "$ROLLBACK_ABSENT" 755 || return 1
+  validate_snapshot_directory_entry app "$ROLLBACK_APP" app || return 1
+  validate_snapshot_directory_entry filesystem "$ROLLBACK_FILESYSTEM" filesystem || return 1
+  validate_snapshot_directory_entry toolchain "$ROLLBACK_TOOLCHAIN" toolchain || return 1
+  validate_snapshot_file_entry newfs "$ROLLBACK_NEWFS" 755 || return 1
+  validate_snapshot_file_entry cli "$ROLLBACK_CLI" 755 || return 1
+  validate_snapshot_file_entry agent "$ROLLBACK_AGENT" 644 || return 1
+  if [ -e "$ROLLBACK_AGENT" ]; then
+    validate_agent_plist "$ROLLBACK_AGENT" || return 1
+  fi
+  validate_snapshot_file_entry uninstall "$ROLLBACK_UNINSTALL" 755 || return 1
+
+  if [ -e "$ROLLBACK_ORIGINAL_PLIST" ] || [ -L "$ROLLBACK_ORIGINAL_PLIST" ]; then
+    [ ! -e "$ROLLBACK_ABSENT/daemon" ] && [ ! -L "$ROLLBACK_ABSENT/daemon" ] || return 1
+    previous_executable="$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "$ROLLBACK_ORIGINAL_PLIST")" || return 1
+    [ "$previous_executable" = "$PRIVILEGED_EXECUTABLE" ] \
+      || [ "$previous_executable" = "$LEGACY_EXECUTABLE" ] || return 1
+    validate_daemon_plist "$ROLLBACK_ORIGINAL_PLIST" "$previous_executable" || return 1
+    validate_runtime_bundle "$ROLLBACK_RUNTIME" || return 1
+    validate_daemon_plist "$ROLLBACK_PLIST" "$ROLLBACK_EXECUTABLE" || return 1
+  else
+    snapshot_entry_is_absent daemon "$ROLLBACK_ORIGINAL_PLIST" || return 1
+    [ ! -e "$ROLLBACK_RUNTIME" ] && [ ! -L "$ROLLBACK_RUNTIME" ] \
+      && [ ! -e "$ROLLBACK_PLIST" ] && [ ! -L "$ROLLBACK_PLIST" ] || return 1
+  fi
+  if [ -e "$ROLLBACK_SERVICE_MARKER" ] || [ -L "$ROLLBACK_SERVICE_MARKER" ]; then
+    validate_snapshot_file "$ROLLBACK_SERVICE_MARKER" 644 || return 1
+    [ -e "$ROLLBACK_ORIGINAL_PLIST" ] || return 1
+  fi
+  if [ -e "$ROLLBACK_SERVICE_DISABLED" ] || [ -L "$ROLLBACK_SERVICE_DISABLED" ]; then
+    validate_snapshot_file "$ROLLBACK_SERVICE_DISABLED" 644 || return 1
+    [ "$(<"$ROLLBACK_SERVICE_DISABLED")" = "0" ] || [ "$(<"$ROLLBACK_SERVICE_DISABLED")" = "1" ] || return 1
+  fi
+  if [ -e "$ROLLBACK_AGENT_MARKER" ] || [ -L "$ROLLBACK_AGENT_MARKER" ]; then
+    validate_snapshot_file "$ROLLBACK_AGENT_MARKER" 644 || return 1
+    marker_value="$(<"$ROLLBACK_AGENT_MARKER")"
+    [[ "$marker_value" =~ ^[0-9]+$ ]] && [ "$marker_value" != "0" ] || return 1
+    [ -e "$ROLLBACK_AGENT" ] || return 1
+  fi
+  if [ -e "$ROLLBACK_AGENT_DISABLED" ] || [ -L "$ROLLBACK_AGENT_DISABLED" ]; then
+    validate_snapshot_file "$ROLLBACK_AGENT_DISABLED" 644 || return 1
+    [ "$(<"$ROLLBACK_AGENT_DISABLED")" = "0" ] || [ "$(<"$ROLLBACK_AGENT_DISABLED")" = "1" ] || return 1
+  fi
+}
+
+remove_managed_rollback_snapshot() {
+  [ -e "$ROLLBACK_ROOT" ] || [ -L "$ROLLBACK_ROOT" ] || return 0
+  validate_rollback_snapshot || {
+    echo "Warning: retained an unrecognized upgrade rollback directory at $ROLLBACK_ROOT" >&2
+    return 1
+  }
+  /bin/rm -rf "$ROLLBACK_ROOT"
+}
+
+write_upgrade_transaction_value() {
+  local key="$1"
+  local value="$2"
+  local temporary=""
+
+  case "$key" in
+    state) ;;
+    *) return 1 ;;
+  esac
+  validate_upgrade_transaction || return 1
+  temporary="$(/usr/bin/mktemp "$UPGRADE_TRANSACTION_ROOT/.state.XXXXXX")"
+  printf '%s\n' "$value" > "$temporary"
+  /usr/sbin/chown root:wheel "$temporary"
+  /bin/chmod 644 "$temporary"
+  durably_sync_paths "$temporary"
+  /bin/mv -f "$temporary" "$UPGRADE_TRANSACTION_STATE"
+  durably_sync_paths "$UPGRADE_TRANSACTION_ROOT"
+}
+
+validate_upgrade_transaction() {
+  local state=""
+  [ -d "$UPGRADE_TRANSACTION_ROOT" ] && [ ! -L "$UPGRADE_TRANSACTION_ROOT" ] || return 1
+  verify_path_metadata "$UPGRADE_TRANSACTION_ROOT" 755 || return 1
+  validate_snapshot_file "$UPGRADE_TRANSACTION_VERSION" 644 || return 1
+  [ "$(<"$UPGRADE_TRANSACTION_VERSION")" = "1" ] || return 1
+  validate_snapshot_file "$UPGRADE_TRANSACTION_STATE" 644 || return 1
+  state="$(<"$UPGRADE_TRANSACTION_STATE")"
+  [ "$state" = "prepared" ] || [ "$state" = "rollback-active" ] \
+    || [ "$state" = "candidate-active" ] || [ "$state" = "committed" ] || return 1
+}
+
+remove_upgrade_transaction() {
+  [ -e "$UPGRADE_TRANSACTION_ROOT" ] || [ -L "$UPGRADE_TRANSACTION_ROOT" ] || return 0
+  validate_upgrade_transaction || return 1
+  /bin/rm -rf "$UPGRADE_TRANSACTION_ROOT"
 }
 
 wait_for_service_unloaded() {
@@ -89,34 +1070,173 @@ wait_for_service_unloaded() {
   local seconds="$2"
   local waited=0
 
-  while launchctl print "system/$label" >/dev/null 2>&1; do
-    if [ "$waited" -ge "$seconds" ]; then
-      echo "Warning: $label did not unload within ${seconds}s"
+  while true; do
+    if launchctl_service_state "system/$label"; then
+      :
+    else
+      local status=$?
+      [ "$status" -eq 1 ] && return 0
       return 1
     fi
-    sleep 1
+    if [ "$waited" -ge "$seconds" ]; then
+      echo "Error: $label did not unload within ${seconds}s" >&2
+      return 1
+    fi
+    /bin/sleep 1
     waited=$((waited + 1))
   done
   return 0
 }
 
+wait_for_service_running() {
+  local label="$1"
+  local expected_executable="$2"
+  local seconds="$3"
+  local waited=0
+  local output=""
+  local pid=""
+  local executable=""
+  local status=0
+
+  while [ "$waited" -lt "$seconds" ]; do
+    if launchctl_service_state "system/$label"; then
+      output="$LAUNCHCTL_OUTPUT"
+    else
+      status=$?
+      [ "$status" -eq 1 ] || return 1
+      output=""
+    fi
+    pid="$(/usr/bin/awk '$1 == "pid" && $2 == "=" { print $3; exit }' <<< "$output")"
+    if [[ "$pid" =~ ^[0-9]+$ ]]; then
+      executable="$(/bin/ps -p "$pid" -o comm= 2>/dev/null)" || executable=""
+      executable="${executable#"${executable%%[![:space:]]*}"}"
+      if [ "$executable" = "$expected_executable" ]; then
+        return 0
+      fi
+    fi
+    /bin/sleep 1
+    waited=$((waited + 1))
+  done
+  echo "Error: $label did not remain running from $expected_executable within ${seconds}s" >&2
+  return 1
+}
+
+bootout_system_service() {
+  local label="$1"
+  local plist="$2"
+  local status=0
+  local inspect_status=0
+
+  if /bin/launchctl bootout "system/$label" >/dev/null 2>&1; then
+    :
+  else
+    status=$?
+    if launchctl_service_state "system/$label"; then
+      inspect_status=0
+    else
+      inspect_status=$?
+    fi
+    [ "$inspect_status" -eq 1 ] || {
+      echo "Error: launchd refused to stop $label (status $status)." >&2
+      return 1
+    }
+  fi
+  if /bin/launchctl bootout system "$plist" >/dev/null 2>&1; then
+    :
+  else
+    status=$?
+    if launchctl_service_state "system/$label"; then
+      inspect_status=0
+    else
+      inspect_status=$?
+    fi
+    [ "$inspect_status" -eq 1 ] || {
+      echo "Error: launchd refused to stop the installed $label service (status $status)." >&2
+      return 1
+    }
+  fi
+  wait_for_service_unloaded "$label" 30
+}
+
+validate_app_support_path() {
+  if [ -L "$APP_SUPPORT" ]; then
+    echo "Error: refusing to operate through a symlinked NTFS Access application support path." >&2
+    return 1
+  fi
+  if [ -e "$APP_SUPPORT" ] && [ ! -d "$APP_SUPPORT" ]; then
+    echo "Error: NTFS Access application support path is not a directory." >&2
+    return 1
+  fi
+}
+
+validate_alternate_root_ancestors() {
+  local relative_path=""
+  local current=""
+  local component=""
+  local -a components=()
+
+  [ "$TARGET_ROOT" != "/" ] || return 0
+  current="${TARGET_ROOT%/}"
+  [ -n "$current" ] || current="/"
+  while [ "$current" != "/" ]; do
+    if [ -L "$current" ]; then
+      echo "Error: refusing a symlinked alternate install root ancestor: $current" >&2
+      return 1
+    fi
+    [ -d "$current" ] || {
+      echo "Error: alternate install root ancestor is unavailable: $current" >&2
+      return 1
+    }
+    current="$(/usr/bin/dirname "$current")"
+  done
+  [[ "$TARGET_ROOT" == /* ]] && [ -d "$TARGET_ROOT" ] && [ ! -L "$TARGET_ROOT" ] || {
+    echo "Error: alternate install root is unavailable or unsafe: $TARGET_ROOT" >&2
+    return 1
+  }
+
+  for relative_path in \
+    "/Applications" \
+    "/Library/Application Support" \
+    "/Library/Filesystems" \
+    "/Library/NTFSAccess" \
+    "/Library/LaunchDaemons" \
+    "/Library/LaunchAgents" \
+    "/usr/local/bin" \
+    "/var/log"; do
+    current="${TARGET_ROOT%/}"
+    IFS='/' read -r -a components <<< "${relative_path#/}"
+    for component in "${components[@]}"; do
+      current="$current/$component"
+      if [ -L "$current" ]; then
+        echo "Error: refusing to operate through symlinked alternate-root ancestor: $current" >&2
+        return 1
+      fi
+      if [ -e "$current" ] && [ ! -d "$current" ]; then
+        echo "Error: alternate-root ancestor is not a directory: $current" >&2
+        return 1
+      fi
+    done
+  done
+}
+
 bootstrap_system_service_with_retry() {
   local label="$1"
   local plist="$2"
+  local expected_executable="$3"
   local attempt=1
 
+  /bin/launchctl enable "system/$label" || return 1
   while [ "$attempt" -le 5 ]; do
-    if launchctl bootstrap system "$plist"; then
-      launchctl enable "system/$label" || true
-      launchctl kickstart -k "system/$label" || true
-      return 0
+    if /bin/launchctl bootstrap system "$plist"; then
+      /bin/launchctl kickstart -k "system/$label" || true
+      if wait_for_service_running "$label" "$expected_executable" 15; then
+        return 0
+      fi
     fi
 
     echo "Warning: bootstrap attempt $attempt failed for $label; retrying"
-    launchctl bootout "system/$label" >/dev/null 2>&1 || true
-    launchctl bootout system "$plist" >/dev/null 2>&1 || true
-    wait_for_service_unloaded "$label" 10 || true
-    sleep 2
+    bootout_system_service "$label" "$plist" || return 1
+    /bin/sleep 2
     attempt=$((attempt + 1))
   done
 
@@ -124,70 +1244,492 @@ bootstrap_system_service_with_retry() {
   return 1
 }
 
-consume_stale_live_job_trigger() {
-  rm -f "$LIVEJOB_STAGE/requests/live-job.trigger" 2>/dev/null || true
+wait_for_gui_service_running() {
+  local uid="$1"
+  local expected_executable="$2"
+  local seconds="$3"
+  local waited=0
+  local output=""
+  local pid=""
+  local executable=""
+  local status=0
+  while [ "$waited" -lt "$seconds" ]; do
+    if launchctl_service_state "gui/$uid/com.ntfsaccess.menu"; then
+      output="$LAUNCHCTL_OUTPUT"
+    else
+      status=$?
+      [ "$status" -eq 1 ] || return 1
+      output=""
+    fi
+    pid="$(/usr/bin/awk '$1 == "pid" && $2 == "=" { print $3 }' <<< "$output")"
+    if [[ "$pid" =~ ^[0-9]+$ ]]; then
+      executable="$(/bin/ps -p "$pid" -o comm= 2>/dev/null)" || executable=""
+      executable="${executable#"${executable%%[![:space:]]*}"}"
+      [ "$executable" = "$expected_executable" ] && return 0
+    fi
+    /bin/sleep 1
+    waited=$((waited + 1))
+  done
+  echo "Error: menu agent did not remain running from $expected_executable within ${seconds}s" >&2
+  return 1
 }
 
-mkdir -p "$APP_SUPPORT"
-chmod 755 "$APP_SUPPORT"
-rm -f "$APP_SUPPORT/mountd" 2>/dev/null || true
-prepare_livejob_directory "$LIVEJOB_STAGE" 755
-prepare_livejob_directory "$LIVEJOB_STAGE/requests" 1777
-prepare_livejob_directory "$LIVEJOB_STAGE/logs" 755
-if [ -e "$LIVEJOB_STAGE/live-job.conf" ] && [ ! -e "$LIVEJOB_STAGE/requests/live-job.conf" ]; then
-  mv "$LIVEJOB_STAGE/live-job.conf" "$LIVEJOB_STAGE/requests/live-job.conf" 2>/dev/null || true
-fi
-if [ -e "$LIVEJOB_STAGE/live-job.trigger" ] && [ ! -e "$LIVEJOB_STAGE/requests/live-job.trigger" ]; then
-  mv "$LIVEJOB_STAGE/live-job.trigger" "$LIVEJOB_STAGE/requests/live-job.trigger" 2>/dev/null || true
-fi
-if [ -f "$LIVEJOB_STAGE/requests/live-job.conf" ]; then
-  chmod 644 "$LIVEJOB_STAGE/requests/live-job.conf" 2>/dev/null || true
-fi
-if [ -f "$LIVEJOB_STAGE/requests/live-job.trigger" ]; then
-  chmod 644 "$LIVEJOB_STAGE/requests/live-job.trigger" 2>/dev/null || true
-fi
-consume_stale_live_job_trigger
+stage_previous_payloads() {
+  local -a sources=(
+    "$ROLLBACK_APP"
+    "$ROLLBACK_FILESYSTEM"
+    "$ROLLBACK_TOOLCHAIN"
+    "$ROLLBACK_NEWFS"
+    "$ROLLBACK_CLI"
+    "$ROLLBACK_AGENT"
+    "$ROLLBACK_UNINSTALL"
+    "$ROLLBACK_ORIGINAL_PLIST"
+  )
+  local -a destinations=(
+    "$APP_PATH"
+    "$FILESYSTEM_BUNDLE"
+    "$TOOLCHAIN_ROOT"
+    "$NEWFS_PATH"
+    "$CLI_PATH"
+    "$AGENT_PLIST"
+    "$UNINSTALL_PATH"
+    "$DAEMON_PLIST"
+  )
+  local -a keys=(app filesystem toolchain newfs cli agent uninstall daemon)
+  local -a types=(directory directory directory file file file file file)
+  local -a kinds=(app filesystem toolchain file file file file file)
+  local -a modes=(0 0 0 755 755 644 755 644)
+  local index=0
+  local parent=""
+  local stage=""
 
-if [ -d "$FILESYSTEM_BUNDLE" ]; then
-  chmod 755 "$FILESYSTEM_BUNDLE"
-  chmod 755 "$FILESYSTEM_BUNDLE/Contents"
-  chmod 755 "$FILESYSTEM_BUNDLE/Contents/Resources"
-  chmod 755 "$FILESYSTEM_BUNDLE/Contents/Resources/mount_ntfsaccess" || true
-  chmod 755 "$FILESYSTEM_BUNDLE/Contents/Resources/ntfsaccess.util" || true
-  chmod 755 "$FILESYSTEM_BUNDLE/Contents/Resources/newfs_ntfsaccess" || true
-  chmod 644 "$FILESYSTEM_BUNDLE/Contents/Info.plist" || true
+  validate_rollback_snapshot || return 1
+  RESTORE_STAGES=()
+  FAILED_CANDIDATES=()
+  RESTORE_DESTINATIONS=("${destinations[@]}")
+  RESTORE_PRESENT=()
+  SWAPPED_COUNT=0
+
+  for index in "${!sources[@]}"; do
+    parent="$(/usr/bin/dirname "${destinations[$index]}")"
+    [ -d "$parent" ] && [ ! -L "$parent" ] || return 1
+    stage="$parent/.ntfsaccess-restore-$$-$index"
+    [ ! -e "$stage" ] && [ ! -L "$stage" ] || return 1
+    RESTORE_STAGES[$index]="$stage"
+    FAILED_CANDIDATES[$index]="$parent/.ntfsaccess-candidate-$$-$index"
+    [ ! -e "${FAILED_CANDIDATES[$index]}" ] && [ ! -L "${FAILED_CANDIDATES[$index]}" ] || return 1
+
+    if [ -e "${sources[$index]}" ] || [ -L "${sources[$index]}" ]; then
+      RESTORE_PRESENT[$index]=1
+      if [ "${types[$index]}" = "directory" ]; then
+        /usr/bin/ditto --noextattr --noqtn "${sources[$index]}" "$stage" || return 1
+        validate_snapshot_tree "$stage" "${kinds[$index]}" || return 1
+      else
+        /usr/bin/install -o root -g wheel -m "${modes[$index]}" "${sources[$index]}" "$stage" || return 1
+        validate_snapshot_file "$stage" "${modes[$index]}" || return 1
+      fi
+    else
+      snapshot_entry_is_absent "${keys[$index]}" "${sources[$index]}" || return 1
+      RESTORE_PRESENT[$index]=0
+      RESTORE_STAGES[$index]=""
+    fi
+  done
+}
+
+rollback_candidate_swaps() {
+  local index=0
+  for ((index = SWAPPED_COUNT - 1; index >= 0; index--)); do
+    if [ -e "${RESTORE_DESTINATIONS[$index]}" ] || [ -L "${RESTORE_DESTINATIONS[$index]}" ]; then
+      /bin/rm -rf "${RESTORE_DESTINATIONS[$index]}" || return 1
+    fi
+    if [ -e "${FAILED_CANDIDATES[$index]}" ] || [ -L "${FAILED_CANDIDATES[$index]}" ]; then
+      /bin/mv "${FAILED_CANDIDATES[$index]}" "${RESTORE_DESTINATIONS[$index]}" || return 1
+    fi
+  done
+  SWAPPED_COUNT=0
+}
+
+swap_previous_payloads_into_place() {
+  local index=0
+  for index in "${!RESTORE_DESTINATIONS[@]}"; do
+    if [ -e "${RESTORE_DESTINATIONS[$index]}" ] || [ -L "${RESTORE_DESTINATIONS[$index]}" ]; then
+      /bin/mv "${RESTORE_DESTINATIONS[$index]}" "${FAILED_CANDIDATES[$index]}" || {
+        rollback_candidate_swaps || true
+        return 1
+      }
+    fi
+    SWAPPED_COUNT=$((index + 1))
+    if [ "${RESTORE_PRESENT[$index]}" -eq 1 ]; then
+      /bin/mv "${RESTORE_STAGES[$index]}" "${RESTORE_DESTINATIONS[$index]}" || {
+        rollback_candidate_swaps || true
+        return 1
+      }
+      RESTORE_STAGES[$index]=""
+    fi
+  done
+}
+
+validate_restored_payloads() {
+  validate_snapshot_directory_entry app "$APP_PATH" app || return 1
+  validate_snapshot_directory_entry filesystem "$FILESYSTEM_BUNDLE" filesystem || return 1
+  validate_snapshot_directory_entry toolchain "$TOOLCHAIN_ROOT" toolchain || return 1
+  validate_snapshot_file_entry newfs "$NEWFS_PATH" 755 || return 1
+  validate_snapshot_file_entry cli "$CLI_PATH" 755 || return 1
+  validate_snapshot_file_entry agent "$AGENT_PLIST" 644 || return 1
+  validate_snapshot_file_entry uninstall "$UNINSTALL_PATH" 755 || return 1
+  if [ -e "$ROLLBACK_ORIGINAL_PLIST" ]; then
+    [ -f "$DAEMON_PLIST" ] && [ ! -L "$DAEMON_PLIST" ] || return 1
+    /usr/bin/cmp -s "$ROLLBACK_ORIGINAL_PLIST" "$DAEMON_PLIST" || return 1
+  else
+    [ ! -e "$DAEMON_PLIST" ] && [ ! -L "$DAEMON_PLIST" ] || return 1
+  fi
+}
+
+discard_failed_candidates() {
+  local index=0
+  for index in "${!FAILED_CANDIDATES[@]}"; do
+    if [ -e "${FAILED_CANDIDATES[$index]}" ] || [ -L "${FAILED_CANDIDATES[$index]}" ]; then
+      /bin/rm -rf "${FAILED_CANDIDATES[$index]}" || {
+        echo "Warning: retained failed candidate payload at ${FAILED_CANDIDATES[$index]}" >&2
+        continue
+      }
+    fi
+    FAILED_CANDIDATES[$index]=""
+  done
+}
+
+restore_previous_install() {
+  local previous_executable=""
+  local previous_uid=""
+  local agent_restore_status=0
+
+  stage_previous_payloads || return 1
+  bootout_system_service com.ntfsaccess.mountd "$DAEMON_PLIST" || return 1
+  stop_existing_menu_app || return 1
+  if [ -e "$ROLLBACK_AGENT_MARKER" ]; then
+    previous_uid="$(<"$ROLLBACK_AGENT_MARKER")"
+    /bin/launchctl bootout "gui/$previous_uid/com.ntfsaccess.menu" >/dev/null 2>&1 || true
+    /bin/launchctl bootout "gui/$previous_uid" "$AGENT_PLIST" >/dev/null 2>&1 || true
+  else
+    previous_uid="$(/usr/bin/stat -f '%u' /dev/console 2>/dev/null || true)"
+  fi
+  swap_previous_payloads_into_place || return 1
+  validate_restored_payloads || {
+    rollback_candidate_swaps || true
+    return 1
+  }
+
+  if [ -e "$ROLLBACK_SERVICE_MARKER" ]; then
+    previous_executable="$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "$DAEMON_PLIST")" || return 1
+    bootstrap_system_service_with_retry \
+      com.ntfsaccess.mountd "$DAEMON_PLIST" "$previous_executable" || return 1
+  fi
+  apply_launchd_disabled_state system com.ntfsaccess.mountd "$ROLLBACK_SERVICE_DISABLED" || return 1
+  if [[ "$previous_uid" =~ ^[0-9]+$ ]] && [ "$previous_uid" != "0" ]; then
+    if [ -e "$ROLLBACK_AGENT_MARKER" ]; then
+      /bin/launchctl enable "gui/$previous_uid/com.ntfsaccess.menu" || return 1
+      if ! /bin/launchctl bootstrap "gui/$previous_uid" "$AGENT_PLIST"; then
+        apply_launchd_disabled_state "gui/$previous_uid" com.ntfsaccess.menu "$ROLLBACK_AGENT_DISABLED" || true
+        return 1
+      fi
+      /bin/launchctl kickstart -k "gui/$previous_uid/com.ntfsaccess.menu" >/dev/null 2>&1 || true
+      wait_for_gui_service_running "$previous_uid" "$LEGACY_EXECUTABLE" 15 || agent_restore_status=1
+    fi
+    apply_launchd_disabled_state "gui/$previous_uid" com.ntfsaccess.menu "$ROLLBACK_AGENT_DISABLED" || return 1
+    [ "$agent_restore_status" -eq 0 ] || return 1
+  fi
+  discard_failed_candidates
+  SWAPPED_COUNT=0
+  return 0
+}
+
+bootstrap_rollback_service() {
+  validate_rollback_snapshot || return 1
+  bootout_system_service com.ntfsaccess.mountd "$DAEMON_PLIST" || return 1
+  if [ -e "$ROLLBACK_SERVICE_MARKER" ]; then
+    bootstrap_system_service_with_retry \
+      com.ntfsaccess.mountd "$ROLLBACK_PLIST" "$ROLLBACK_EXECUTABLE" || return 1
+  fi
+  apply_launchd_disabled_state system com.ntfsaccess.mountd "$ROLLBACK_SERVICE_DISABLED" || return 1
+}
+
+recover_install_failure() {
+  local original_status="$1"
+  trap - ERR
+  if [ "${BASH_SUBSHELL:-0}" -ne 0 ]; then
+    exit "$original_status"
+  fi
+  if [ "$INSTALL_RECOVERY_IN_PROGRESS" -ne 0 ]; then
+    exit "$original_status"
+  fi
+  INSTALL_RECOVERY_IN_PROGRESS=1
+  set +e
+  if [ "$TRANSACTION_RECOVERY_ARMED" -eq 1 ] && [ "$TRANSACTION_COMMITTED" -eq 0 ]; then
+    if restore_previous_install; then
+      echo "Error: candidate activation failed; the complete previous NTFS Access installation was restored." >&2
+    else
+      rollback_candidate_swaps >/dev/null 2>&1 || true
+      if bootstrap_rollback_service; then
+        echo "Error: full rollback could not complete; the verified rollback daemon remains active and recovery evidence was retained." >&2
+      else
+        echo "Error: candidate activation and verified rollback both failed; recovery evidence was retained at $ROLLBACK_ROOT." >&2
+      fi
+    fi
+  fi
+  exit "$original_status"
+}
+
+remove_stale_livejob_support() {
+  local output=""
+  local pid=""
+  local uid=""
+  local command_line=""
+  local start_id=""
+  local directory=""
+  local metadata=""
+  local owner=""
+  local group=""
+  local mode=""
+  local path=""
+  local waited=0
+  local live=0
+  local status=0
+  local parent_pid=""
+  local child_pid=""
+  local changed=1
+  local process_spec=""
+  local expected_start=""
+  local existing_spec=""
+  local existing_pid=""
+  local already_recorded=0
+  local -a runner_pids=()
+  local -a runner_processes=()
+
+  if [ "$TARGET_ROOT" = "/" ]; then
+    /bin/launchctl bootout system "$LIVEJOB_PLIST" >/dev/null 2>&1 || true
+    /bin/launchctl bootout system/com.ntfsaccess.livejob >/dev/null 2>&1 || true
+    wait_for_service_unloaded com.ntfsaccess.livejob 30 || return 1
+
+    output="$(/bin/ps -axo pid=)" || {
+      echo "Error: process state cannot be inspected before removing legacy live-job support." >&2
+      return 1
+    }
+    while IFS= read -r pid; do
+      pid="${pid//[[:space:]]/}"
+      [[ "$pid" =~ ^[0-9]+$ ]] || continue
+      if ! uid="$(/bin/ps -p "$pid" -o uid= 2>/dev/null)"; then
+        /bin/kill -0 "$pid" 2>/dev/null && {
+          echo "Error: process $pid exists but its owner cannot be inspected before live-job cleanup." >&2
+          return 1
+        }
+        continue
+      fi
+      uid="${uid//[[:space:]]/}"
+      [ "$uid" = "0" ] || continue
+      if inspect_process "$pid"; then
+        command_line="$PROCESS_COMMAND"
+        start_id="$PROCESS_START_ID"
+      else
+        status=$?
+        [ "$status" -eq 2 ] && continue
+        return "$status"
+      fi
+      if [ "$command_line" = "$LIVEJOB_RUNNER" ] \
+          || [[ "$command_line" == "$LIVEJOB_RUNNER "* ]] \
+          || [ "$command_line" = "/bin/bash $LIVEJOB_RUNNER" ] \
+          || [[ "$command_line" == "/bin/bash $LIVEJOB_RUNNER "* ]]; then
+        runner_pids+=("$pid"$'\t'"$start_id")
+      fi
+    done <<< "$output"
+    if [ "${#runner_pids[@]}" -gt 0 ]; then
+      while [ "$changed" -eq 1 ]; do
+        changed=0
+        while IFS= read -r child_pid; do
+          child_pid="${child_pid//[[:space:]]/}"
+          [[ "$child_pid" =~ ^[0-9]+$ ]] || continue
+          for process_spec in "${runner_pids[@]}"; do
+            IFS=$'\t' read -r pid expected_start <<< "$process_spec"
+            if inspect_process "$pid"; then
+              [ "$PROCESS_START_ID" = "$expected_start" ] || continue
+            else
+              status=$?
+              [ "$status" -eq 2 ] && continue
+              return "$status"
+            fi
+            parent_pid="$(/bin/ps -p "$child_pid" -o ppid= 2>/dev/null)" || {
+              /bin/kill -0 "$child_pid" 2>/dev/null && return 1
+              continue 2
+            }
+            parent_pid="${parent_pid//[[:space:]]/}"
+            if [ "$parent_pid" = "$pid" ]; then
+              if inspect_process "$child_pid"; then
+                start_id="$PROCESS_START_ID"
+              else
+                status=$?
+                [ "$status" -eq 2 ] && continue 2
+                return "$status"
+              fi
+              already_recorded=0
+              for existing_spec in "${runner_pids[@]}"; do
+                IFS=$'\t' read -r existing_pid expected_start <<< "$existing_spec"
+                if [ "$existing_pid" = "$child_pid" ]; then
+                  already_recorded=1
+                  break
+                fi
+              done
+              if [ "$already_recorded" -eq 0 ]; then
+                runner_pids+=("$child_pid"$'\t'"$start_id")
+                changed=1
+              fi
+              break
+            fi
+          done
+        done <<< "$output"
+      done
+      runner_processes=("${runner_pids[@]}")
+    fi
+    if [ "${#runner_processes[@]}" -gt 0 ]; then
+      for process_spec in "${runner_processes[@]}"; do
+        IFS=$'\t' read -r pid expected_start <<< "$process_spec"
+        signal_process_if_unchanged TERM "$pid" "$expected_start" || return 1
+      done
+      while [ "$waited" -lt 10 ]; do
+        live=0
+        for process_spec in "${runner_processes[@]}"; do
+          IFS=$'\t' read -r pid expected_start <<< "$process_spec"
+          if inspect_process "$pid"; then
+            [ "$PROCESS_START_ID" = "$expected_start" ] && live=1
+          else
+            status=$?
+            [ "$status" -eq 2 ] || return "$status"
+          fi
+        done
+        [ "$live" -eq 0 ] && break
+        /bin/sleep 1
+        waited=$((waited + 1))
+      done
+      [ "$live" -eq 0 ] || {
+        echo "Error: legacy live-job helper survived bounded termination." >&2
+        return 1
+      }
+    fi
+  fi
+
+  for directory in "$LIVE_TESTS_ROOT" "$LIVE_TESTS_SCRIPTS_ROOT"; do
+    [ ! -e "$directory" ] && [ ! -L "$directory" ] && continue
+    [ -d "$directory" ] && [ ! -L "$directory" ] || {
+      echo "Error: refusing unsafe legacy live-test directory: $directory" >&2
+      return 1
+    }
+    if [ "$TARGET_ROOT" = "/" ]; then
+      metadata="$(/usr/bin/stat -f '%u:%g:%Lp' "$directory" 2>/dev/null)" || return 1
+      IFS=':' read -r owner group mode <<< "$metadata"
+      [ "$owner" = "0" ] && [ "$group" = "0" ] && [[ "$mode" =~ ^[0-7]+$ ]] \
+          && (( (8#$mode & 0022) == 0 )) || {
+        echo "Error: refusing untrusted legacy live-test directory: $directory" >&2
+        return 1
+      }
+    fi
+  done
+
+  for path in \
+    "$LIVEJOB_PLIST" \
+    "$LIVEJOB_RUNNER" \
+    "$LIVEJOB_LOG" \
+    "$LEGACY_MOUNTD_PATH" \
+    "${LEGACY_LIVE_TEST_SCRIPTS[@]}"; do
+    [ ! -e "$path" ] && [ ! -L "$path" ] && continue
+    [ -f "$path" ] && [ ! -L "$path" ] || {
+      echo "Error: refusing to remove unsafe legacy payload path: $path" >&2
+      return 1
+    }
+    if [ "$TARGET_ROOT" = "/" ]; then
+      [ "$(/usr/bin/stat -f '%u:%g' "$path" 2>/dev/null)" = "0:0" ] || {
+        echo "Error: refusing to remove untrusted legacy payload path: $path" >&2
+        return 1
+      }
+    fi
+    /bin/rm -f "$path" || return 1
+  done
+  /bin/rmdir "$LIVE_TESTS_SCRIPTS_ROOT" >/dev/null 2>&1 || true
+  /bin/rmdir "$LIVE_TESTS_ROOT" >/dev/null 2>&1 || true
+}
+
+validate_alternate_root_ancestors
+validate_app_support_path
+if [ -e "$UNINSTALL_TRANSACTION_ROOT" ] || [ -L "$UNINSTALL_TRANSACTION_ROOT" ]; then
+  trusted_packaged_recovery_uninstaller "$RECOVERY_UNINSTALLER" || {
+    echo "Error: interrupted uninstall recovery requires the packaged uninstaller." >&2
+    exit 1
+  }
+  if [ "$TARGET_ROOT" = "/" ]; then
+    "$RECOVERY_UNINSTALLER" --recover-only
+  else
+    NTFSACCESS_TARGET_ROOT="$TARGET_ROOT" "$RECOVERY_UNINSTALLER" --recover-only
+  fi
 fi
+/bin/mkdir -p "$APP_SUPPORT"
+/bin/chmod 755 "$APP_SUPPORT"
 
 if [ "$TARGET_ROOT" != "/" ]; then
-  echo "Skipped launchctl bootstrap for alternate install target: $TARGET_ROOT"
+  remove_stale_livejob_support
+  echo "Skipped privileged metadata repair and launchctl bootstrap for alternate install target: $TARGET_ROOT"
   exit 0
 fi
 
+validate_rollback_snapshot || {
+  echo "Error: a complete verified preinstall rollback snapshot is required before candidate activation." >&2
+  exit 1
+}
+TRANSACTION_RECOVERY_ARMED=1
+trap 'recover_install_failure $?' ERR
+
+remove_stale_livejob_support || recover_install_failure 1
 stop_existing_menu_app
-repair_privacy_sensitive_install_paths
+repair_privileged_install_paths
+verify_privileged_installation
+write_upgrade_transaction_value state candidate-active
 
-if [ -f "$DAEMON_PLIST" ]; then
-  launchctl bootout system "$DAEMON_PLIST" >/dev/null 2>&1 || true
-  launchctl bootout system/com.ntfsaccess.mountd >/dev/null 2>&1 || true
-  wait_for_service_unloaded com.ntfsaccess.mountd 30 || true
-  bootstrap_system_service_with_retry com.ntfsaccess.mountd "$DAEMON_PLIST"
+if bootout_system_service com.ntfsaccess.mountd "$DAEMON_PLIST"; then
+  :
+else
+  recover_install_failure 1
+fi
+if ! bootstrap_system_service_with_retry \
+    com.ntfsaccess.mountd "$DAEMON_PLIST" "$PRIVILEGED_EXECUTABLE"; then
+  recover_install_failure 1
 fi
 
-if [ -f "$LIVEJOB_PLIST" ]; then
-  launchctl bootout system "$LIVEJOB_PLIST" >/dev/null 2>&1 || true
-  launchctl bootout system/com.ntfsaccess.livejob >/dev/null 2>&1 || true
-  wait_for_service_unloaded com.ntfsaccess.livejob 30 || true
-  bootstrap_system_service_with_retry com.ntfsaccess.livejob "$LIVEJOB_PLIST"
-fi
-
-if [ -f "$AGENT_PLIST" ]; then
-  console_uid="$(stat -f '%u' /dev/console 2>/dev/null || echo '')"
-  if [ -n "$console_uid" ] && [ "$console_uid" != "0" ]; then
-    launchctl bootout "gui/$console_uid" "$AGENT_PLIST" >/dev/null 2>&1 || true
-    launchctl bootstrap "gui/$console_uid" "$AGENT_PLIST" >/dev/null 2>&1 || true
-    launchctl kickstart -k "gui/$console_uid/com.ntfsaccess.menu" >/dev/null 2>&1 || true
+console_uid="$(/usr/bin/stat -f '%u' /dev/console 2>/dev/null || echo '')"
+if [ -n "$console_uid" ] && [ "$console_uid" != "0" ]; then
+  agent_disabled="$(recorded_launchd_disabled_state "$ROLLBACK_AGENT_DISABLED")" || recover_install_failure 1
+  if /bin/launchctl bootout "gui/$console_uid" "$AGENT_PLIST" >/dev/null 2>&1; then
+    :
+  else
+    agent_status=$?
+    if launchctl_service_state "gui/$console_uid/com.ntfsaccess.menu"; then
+      recover_install_failure 1
+    else
+      inspect_status=$?
+      [ "$inspect_status" -eq 1 ] || recover_install_failure 1
+    fi
+  fi
+  apply_launchd_disabled_state "gui/$console_uid" com.ntfsaccess.menu "$ROLLBACK_AGENT_DISABLED" || recover_install_failure 1
+  if [ "$agent_disabled" = "1" ]; then
+    echo "Preserved disabled Start with this Mac preference for com.ntfsaccess.menu"
+  else
+    /bin/launchctl bootstrap "gui/$console_uid" "$AGENT_PLIST" || recover_install_failure 1
+    /bin/launchctl kickstart -k "gui/$console_uid/com.ntfsaccess.menu" >/dev/null 2>&1 || true
+    wait_for_gui_service_running "$console_uid" "$LEGACY_EXECUTABLE" 15 || recover_install_failure 1
   fi
 fi
+
+write_upgrade_transaction_value state committed
+TRANSACTION_COMMITTED=1
+TRANSACTION_RECOVERY_ARMED=0
+trap - ERR
+remove_managed_rollback_snapshot || echo "Warning: retained verified rollback evidence at $ROLLBACK_ROOT" >&2
+remove_upgrade_transaction || echo "Warning: retained upgrade transaction journal at $UPGRADE_TRANSACTION_ROOT" >&2
 
 /usr/sbin/diskutil listFilesystems >/dev/null 2>&1 || true
 

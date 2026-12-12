@@ -1,22 +1,45 @@
 import Foundation
 
 public final class XPCClient {
-    private let connection: NSXPCConnection
+    private let connectionFactory: () -> NSXPCConnection
+    private let connectionLock = NSLock()
+    private var connection: NSXPCConnection?
 
     public init() {
-        self.connection = NSXPCConnection(machServiceName: XPCConstants.machServiceName, options: .privileged)
-        self.connection.remoteObjectInterface = XPCInterfaceFactory.make()
-        self.connection.resume()
+        self.connectionFactory = {
+            NSXPCConnection(machServiceName: XPCConstants.machServiceName, options: .privileged)
+        }
+        self.connection = nil
+        self.connection = makeConnection()
+    }
+
+    init(connectionFactory: @escaping () -> NSXPCConnection) {
+        self.connectionFactory = connectionFactory
+        self.connection = nil
+        self.connection = makeConnection()
     }
 
     deinit {
-        connection.invalidate()
+        connectionLock.lock()
+        let connection = self.connection
+        self.connection = nil
+        connectionLock.unlock()
+        connection?.invalidate()
+    }
+
+    public func getDashboardState(completion: @escaping (Result<DashboardStateDTO, Error>) -> Void) {
+        guard let proxy = proxy(completion: completion) else {
+            completion(.failure(XPCClientError.proxyUnavailable))
+            return
+        }
+
+        proxy.getDashboardState { state in
+            completion(.success(state))
+        }
     }
 
     public func getServiceState(completion: @escaping (Result<ServiceStateDTO, Error>) -> Void) {
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
-            completion(.failure(error))
-        }) as? NTFSAccessXPCProtocol else {
+        guard let proxy = proxy(completion: completion) else {
             completion(.failure(XPCClientError.proxyUnavailable))
             return
         }
@@ -27,9 +50,7 @@ public final class XPCClient {
     }
 
     public func getVolumeStates(completion: @escaping (Result<[VolumeStateDTO], Error>) -> Void) {
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
-            completion(.failure(error))
-        }) as? NTFSAccessXPCProtocol else {
+        guard let proxy = proxy(completion: completion) else {
             completion(.failure(XPCClientError.proxyUnavailable))
             return
         }
@@ -40,9 +61,7 @@ public final class XPCClient {
     }
 
     public func scanNow(completion: @escaping (Result<OperationResultDTO, Error>) -> Void) {
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
-            completion(.failure(error))
-        }) as? NTFSAccessXPCProtocol else {
+        guard let proxy = proxy(completion: completion) else {
             completion(.failure(XPCClientError.proxyUnavailable))
             return
         }
@@ -53,9 +72,7 @@ public final class XPCClient {
     }
 
     public func scanNowBlocking(completion: @escaping (Result<OperationResultDTO, Error>) -> Void) {
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
-            completion(.failure(error))
-        }) as? NTFSAccessXPCProtocol else {
+        guard let proxy = proxy(completion: completion) else {
             completion(.failure(XPCClientError.proxyUnavailable))
             return
         }
@@ -66,9 +83,7 @@ public final class XPCClient {
     }
 
     public func retryMounts(completion: @escaping (Result<OperationResultDTO, Error>) -> Void) {
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
-            completion(.failure(error))
-        }) as? NTFSAccessXPCProtocol else {
+        guard let proxy = proxy(completion: completion) else {
             completion(.failure(XPCClientError.proxyUnavailable))
             return
         }
@@ -79,9 +94,7 @@ public final class XPCClient {
     }
 
     public func retryMountsBlocking(completion: @escaping (Result<OperationResultDTO, Error>) -> Void) {
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
-            completion(.failure(error))
-        }) as? NTFSAccessXPCProtocol else {
+        guard let proxy = proxy(completion: completion) else {
             completion(.failure(XPCClientError.proxyUnavailable))
             return
         }
@@ -96,9 +109,7 @@ public final class XPCClient {
         action: VolumeRecoveryActionRaw,
         completion: @escaping (Result<OperationResultDTO, Error>) -> Void
     ) {
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
-            completion(.failure(error))
-        }) as? NTFSAccessXPCProtocol else {
+        guard let proxy = proxy(completion: completion) else {
             completion(.failure(XPCClientError.proxyUnavailable))
             return
         }
@@ -112,9 +123,7 @@ public final class XPCClient {
         stableIdentity: String,
         completion: @escaping (Result<OperationResultDTO, Error>) -> Void
     ) {
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
-            completion(.failure(error))
-        }) as? NTFSAccessXPCProtocol else {
+        guard let proxy = proxy(completion: completion) else {
             completion(.failure(XPCClientError.proxyUnavailable))
             return
         }
@@ -125,9 +134,7 @@ public final class XPCClient {
     }
 
     public func setNotificationsEnabled(_ enabled: Bool, completion: @escaping (Result<OperationResultDTO, Error>) -> Void) {
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
-            completion(.failure(error))
-        }) as? NTFSAccessXPCProtocol else {
+        guard let proxy = proxy(completion: completion) else {
             completion(.failure(XPCClientError.proxyUnavailable))
             return
         }
@@ -138,9 +145,7 @@ public final class XPCClient {
     }
 
     public func setDurabilityMode(_ mode: MountDurabilityModeRaw, completion: @escaping (Result<OperationResultDTO, Error>) -> Void) {
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
-            completion(.failure(error))
-        }) as? NTFSAccessXPCProtocol else {
+        guard let proxy = proxy(completion: completion) else {
             completion(.failure(XPCClientError.proxyUnavailable))
             return
         }
@@ -152,6 +157,10 @@ public final class XPCClient {
 
     public func getServiceStateSync(timeout: TimeInterval = 5) throws -> ServiceStateDTO {
         try sync(timeout: timeout, getServiceState)
+    }
+
+    public func getDashboardStateSync(timeout: TimeInterval = 5) throws -> DashboardStateDTO {
+        try sync(timeout: timeout, getDashboardState)
     }
 
     public func getVolumeStatesSync(timeout: TimeInterval = 5) throws -> [VolumeStateDTO] {
@@ -184,9 +193,10 @@ public final class XPCClient {
         }
     }
 
+    // Allow the 300-second natural worker exit wait plus detach/confirmation.
     public func ejectVolumeSync(
         stableIdentity: String,
-        timeout: TimeInterval = 60
+        timeout: TimeInterval = 360
     ) throws -> OperationResultDTO {
         try sync(timeout: timeout) { completion in
             ejectVolume(stableIdentity: stableIdentity, completion: completion)
@@ -220,6 +230,54 @@ public final class XPCClient {
         }
 
         return try output.get()
+    }
+
+    private func makeConnection() -> NSXPCConnection {
+        let connection = connectionFactory()
+        connection.remoteObjectInterface = XPCInterfaceFactory.make()
+        connection.interruptionHandler = { [weak self, weak connection] in
+            self?.resetConnection(connection)
+        }
+        connection.invalidationHandler = { [weak self, weak connection] in
+            self?.resetConnection(connection)
+        }
+        connection.resume()
+        return connection
+    }
+
+    private func currentConnection() -> NSXPCConnection {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
+        if let connection {
+            return connection
+        }
+        let connection = makeConnection()
+        self.connection = connection
+        return connection
+    }
+
+    private func resetConnection(_ failedConnection: NSXPCConnection?) {
+        guard let failedConnection else {
+            return
+        }
+        connectionLock.lock()
+        guard connection === failedConnection else {
+            connectionLock.unlock()
+            return
+        }
+        connection = nil
+        connectionLock.unlock()
+        failedConnection.invalidate()
+    }
+
+    private func proxy<T>(
+        completion: @escaping (Result<T, Error>) -> Void
+    ) -> NTFSAccessXPCProtocol? {
+        let connection = currentConnection()
+        return connection.remoteObjectProxyWithErrorHandler { [weak self, weak connection] error in
+            self?.resetConnection(connection)
+            completion(.failure(error))
+        } as? NTFSAccessXPCProtocol
     }
 }
 

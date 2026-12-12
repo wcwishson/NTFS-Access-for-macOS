@@ -1,0 +1,38 @@
+--- a/libntfs-3g/dir.c
++++ b/libntfs-3g/dir.c
+@@ -528,6 +528,8 @@
+  *		or -1 if not possible (errno tells why)
+  */
+ 
++#include "unicode_lookup_cache.h"
++
+ u64 ntfs_inode_lookup_by_mbsname(ntfs_inode *dir_ni, const char *name)
+ {
+ 	int uname_len;
+@@ -576,7 +578,7 @@
+ 					int lookup_errno = errno;
+ 					item.inum = inum;
+ 					/* Cache only successful lookups and genuine misses. */
+-					if (inum != (u64)-1 || lookup_errno == ENOENT)
++					if (inum != (u64)-1 || (lookup_errno == ENOENT && ntfs_lookup_cache_miss_allowed(name)))
+ 						ntfs_enter_cache(dir_ni->vol->lookup_cache,
+ 							GENERIC(&item),
+ 							lookup_cache_compare);
+--- /dev/null
++++ b/libntfs-3g/unicode_lookup_cache.h
+@@ -0,0 +1,15 @@
++#ifndef NTFSACCESS_UNICODE_LOOKUP_CACHE_H
++#define NTFSACCESS_UNICODE_LOOKUP_CACHE_H
++
++static int ntfs_lookup_cache_miss_allowed(const char *name)
++{
++#if defined(__APPLE__) || defined(__DARWIN__)
++    /* Normalized aliases can differ from the name used to publish a new entry. */
++    for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
++        if (*p & 0x80) return 0;
++#else
++    (void)name;
++#endif
++    return 1;
++}
++#endif

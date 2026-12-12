@@ -1,14 +1,14 @@
 import XCTest
 
 final class PackagingMetadataTests: XCTestCase {
-    func testLaunchDaemonRunsMainAppInMountDaemonModeAndAssociatesMainApp() throws {
+    func testLaunchDaemonRunsProtectedRuntimeWithMainAppPrivacyIdentity() throws {
         let plist = try readPlist("Packaging/LaunchDaemons/com.ntfsaccess.mountd.plist")
 
         let programArguments = try XCTUnwrap(plist["ProgramArguments"] as? [String])
         XCTAssertEqual(
             programArguments,
             [
-                "/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp",
+                "/Library/NTFSAccess/PrivilegedRuntime/Contents/MacOS/NTFSMenuApp",
                 "--mountd"
             ]
         )
@@ -77,8 +77,10 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(launchPreferences.contains("launchctl"))
         XCTAssertTrue(launchPreferences.contains("/Library/LaunchAgents/com.ntfsaccess.menu.plist"))
         XCTAssertTrue(launchPreferences.contains("com.ntfsaccess.menu"))
-        XCTAssertTrue(viewModel.contains("getVolumeStates"))
-        XCTAssertTrue(viewModel.contains("Task { @MainActor [weak self] in\n                switch result"))
+        XCTAssertTrue(viewModel.contains("getDashboardState"))
+        XCTAssertFalse(viewModel.contains("getServiceState"))
+        XCTAssertFalse(viewModel.contains("getVolumeStates"))
+        XCTAssertTrue(viewModel.contains("Task { @MainActor [weak self] in"))
         XCTAssertTrue(viewModel.contains("scanNow"))
         XCTAssertTrue(viewModel.contains("repairVolume"))
         XCTAssertTrue(viewModel.contains("userFacingOperationMessage"))
@@ -142,9 +144,16 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(script.contains("copy_toolchain_binary"))
         XCTAssertTrue(script.contains("ntfs-3g.probe"))
         XCTAssertTrue(script.contains("libntfs-3g.89.dylib"))
-        XCTAssertTrue(script.contains("install_name_tool"))
-        XCTAssertTrue(script.contains("-change \"$MANAGED_TOOLCHAIN_LIB_DIR/libntfs-3g.89.dylib\""))
+        XCTAssertTrue(script.contains("libfuse.2.dylib"))
+        XCTAssertTrue(script.contains("share/licenses/macfuse"))
+        XCTAssertTrue(script.contains("rewrite_required_dependency"))
         XCTAssertTrue(script.contains("@loader_path/../lib/libntfs-3g.89.dylib"))
+        XCTAssertTrue(script.contains("@loader_path/../lib/libfuse.2.dylib"))
+        XCTAssertFalse(
+            script.split(separator: "\n").contains {
+                $0.contains("install_name_tool") && $0.contains("|| true")
+            }
+        )
     }
 
     func testPackageAppScriptBundlesUserFacingControlToolsInsideApp() throws {
@@ -153,8 +162,8 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(script.contains("\"$ROOT_DIR/.build/release/ntfsaccessctl\" \"$MACOS_DIR/ntfsaccessctl\""))
         XCTAssertTrue(script.contains("\"$ROOT_DIR/.build/release/newfs_ntfsaccess\" \"$MACOS_DIR/newfs_ntfsaccess\""))
         XCTAssertTrue(script.contains("chmod 755 \"$MACOS_DIR/ntfsaccessctl\" \"$MACOS_DIR/newfs_ntfsaccess\""))
-        XCTAssertTrue(script.contains("codesign_file \"$MACOS_DIR/ntfsaccessctl\""))
-        XCTAssertTrue(script.contains("codesign_file \"$MACOS_DIR/newfs_ntfsaccess\""))
+        XCTAssertTrue(script.contains("codesign_hardened_file \"$MACOS_DIR/ntfsaccessctl\""))
+        XCTAssertTrue(script.contains("codesign_hardened_file \"$MACOS_DIR/newfs_ntfsaccess\""))
     }
 
     func testPackageAppScriptPrefersStableLocalSigningIdentityWhenAvailable() throws {
@@ -165,11 +174,27 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(script.contains("security find-certificate -c \"$LOCAL_CODESIGN_IDENTITY\""))
         XCTAssertTrue(script.contains("CODESIGN_IDENTITY=\"-\""))
         XCTAssertTrue(script.contains("/usr/bin/codesign --force --sign \"$CODESIGN_IDENTITY\""))
+        XCTAssertTrue(script.contains("/usr/bin/codesign --force --options runtime --sign \"$CODESIGN_IDENTITY\""))
         XCTAssertTrue(script.contains("codesign_file \"$TOOLCHAIN_LIB_DIR/libntfs-3g.89.dylib\""))
+        XCTAssertTrue(script.contains("codesign_file \"$TOOLCHAIN_LIB_DIR/libfuse.2.dylib\""))
+        XCTAssertTrue(script.contains("validate_packaged_toolchain_artifact"))
+        XCTAssertTrue(script.contains("require_universal_macho \"$path\""))
+        XCTAssertTrue(script.contains("require_compatible_macos_deployment_target \"$path\""))
+        XCTAssertTrue(script.contains("Packaged runtime requires a newer macOS release"))
+        XCTAssertTrue(script.contains("validate_generation_aware_lowlevel_toolchain"))
+        XCTAssertTrue(script.contains("Rejected version-3 attribute cache marker"))
+        XCTAssertTrue(script.contains("Rejected version-3 adaptive mtime marker"))
+        XCTAssertTrue(script.contains("Rejected link-aware libfuse marker"))
+        XCTAssertTrue(script.contains("Managed ntfs-3g does not contain the canonical runtime plugin path"))
+        XCTAssertTrue(script.contains("Managed ntfs-3g is not the generation-aware low-level frontend"))
+        XCTAssertTrue(script.contains("identifier \\\"io.macfuse.frameworks.mount\\\""))
+        XCTAssertFalse(script.contains("identifier \\\"libfuse.2\\\""))
         XCTAssertTrue(script.contains("codesign_file \"$TOOLCHAIN_BIN_DIR/$binary\""))
         XCTAssertTrue(script.contains("codesign_file \"$TOOLCHAIN_SBIN_DIR/$binary\""))
         XCTAssertFalse(script.contains("/usr/bin/codesign --force --sign - \"$HELPER_APP_DIR\""))
-        XCTAssertTrue(script.contains("codesign_file \"$APP_DIR\""))
+        XCTAssertTrue(script.contains("codesign_hardened_file \"$MACOS_DIR/ntfsaccessctl\""))
+        XCTAssertTrue(script.contains("codesign_hardened_file \"$MACOS_DIR/newfs_ntfsaccess\""))
+        XCTAssertTrue(script.contains("codesign_hardened_file \"$APP_DIR\""))
         XCTAssertTrue(script.contains("/usr/bin/codesign --verify --deep --strict \"$APP_DIR\""))
     }
 
@@ -177,27 +202,34 @@ final class PackagingMetadataTests: XCTestCase {
         let script = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_pkg.sh"), encoding: .utf8)
 
         XCTAssertTrue(script.contains("/usr/bin/ditto --noextattr --noqtn \"$DIST_DIR/NTFS Access.app\" \"$PKGROOT/Applications/NTFS Access.app\""))
+        XCTAssertTrue(script.contains("/usr/bin/ditto --noextattr --noqtn \"$DIST_DIR/NTFS Access.app\" \"$PKGROOT/Library/NTFSAccess/PrivilegedRuntime\""))
         XCTAssertFalse(script.contains("\"$DIST_DIR/NTFS Access.app/Contents/MacOS/NTFSMenuApp\" \"$PKGROOT/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp\""))
     }
 
-    func testDistributionDeclaresAppleSiliconAndIntelArchitectures() throws {
+    func testDistributionDeclaresAppleSiliconArchitectureOnly() throws {
         let distribution = try String(contentsOf: repositoryRoot().appendingPathComponent("Packaging/distribution.xml"), encoding: .utf8)
 
-        XCTAssertTrue(distribution.contains("hostArchitectures=\"arm64,x86_64\""))
-        XCTAssertFalse(distribution.contains("<options hostArchitectures=\"arm64,x86_64\"/>\n  <options"))
+        XCTAssertTrue(distribution.contains("hostArchitectures=\"arm64\""))
+        XCTAssertFalse(distribution.contains("x86_64"))
     }
 
     func testPackageVersionMetadataIsConsistentForCurrentBuild() throws {
-        let expectedVersion = "1.0.2"
+        let expectedVersion = "1.0.3"
         let appPackageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_app.sh"), encoding: .utf8)
         let packageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_pkg.sh"), encoding: .utf8)
         let distribution = try String(contentsOf: repositoryRoot().appendingPathComponent("Packaging/distribution.xml"), encoding: .utf8)
-        let filesystemInfo = try String(contentsOf: repositoryRoot().appendingPathComponent("Packaging/Filesystems/ntfsaccess.fs/Contents/Info.plist"), encoding: .utf8)
+        let filesystemInfo = try readPlist("Packaging/Filesystems/ntfsaccess.fs/Contents/Info.plist")
+        let appPlistStart = try XCTUnwrap(appPackageScript.range(of: "<?xml version=")?.lowerBound)
+        let appPlistEnd = try XCTUnwrap(appPackageScript.range(of: "</plist>", range: appPlistStart..<appPackageScript.endIndex)?.upperBound)
+        let appData = Data(appPackageScript[appPlistStart..<appPlistEnd].utf8)
+        let appInfo = try XCTUnwrap(PropertyListSerialization.propertyList(from: appData, format: nil) as? [String: Any])
 
-        XCTAssertTrue(appPackageScript.contains("<string>\(expectedVersion)</string>"))
+        for key in ["CFBundleVersion", "CFBundleShortVersionString"] {
+            XCTAssertEqual(appInfo[key] as? String, expectedVersion, "App \(key)")
+            XCTAssertEqual(filesystemInfo[key] as? String, expectedVersion, "Filesystem \(key)")
+        }
         XCTAssertTrue(packageScript.contains("--version \"\(expectedVersion)\""))
         XCTAssertTrue(distribution.contains("version=\"\(expectedVersion)\""))
-        XCTAssertTrue(filesystemInfo.contains("<string>\(expectedVersion)</string>"))
     }
 
     func testPackageDoesNotInstallUnusedHiddenMountDaemonBinary() throws {
@@ -209,7 +241,8 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertFalse(packageScript.contains("Application Support/NTFSAccess/mountd"))
         XCTAssertFalse(verifier.contains("require_installed_path \"$target_root\" \"/Library/Application Support/NTFSAccess/mountd\""))
         XCTAssertFalse(verifier.contains("require_payload_entry \"$payload\" \"./Library/Application Support/NTFSAccess/mountd\""))
-        XCTAssertTrue(postinstall.contains("rm -f \"$APP_SUPPORT/mountd\""))
+        XCTAssertTrue(postinstall.contains("LEGACY_MOUNTD_PATH=\"$APP_SUPPORT/mountd\""))
+        XCTAssertTrue(postinstall.contains("\"$LEGACY_MOUNTD_PATH\" \\\n    \"${LEGACY_LIVE_TEST_SCRIPTS[@]}\""))
     }
 
     func testPackagePkgScriptInstallsManagedToolchainForFilesystemBundle() throws {
@@ -224,6 +257,14 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(script.contains("Library/NTFSAccess/toolchain/sbin/mkntfs"))
         XCTAssertTrue(script.contains("Library/NTFSAccess/toolchain/sbin/ntfslabel"))
         XCTAssertTrue(script.contains("Library/NTFSAccess/toolchain/lib/libntfs-3g.89.dylib"))
+        XCTAssertTrue(script.contains("Library/NTFSAccess/toolchain/lib/libfuse.2.dylib"))
+        XCTAssertTrue(script.contains("Library/NTFSAccess/toolchain/share/licenses/macfuse/License.rtf"))
+        XCTAssertTrue(script.contains("Library/NTFSAccess/toolchain/.ntfsaccess-managed-toolchain"))
+        XCTAssertTrue(script.contains("--payload-files"))
+        XCTAssertTrue(script.contains("validate_packaged_toolchain_artifact"))
+        XCTAssertTrue(script.contains("validate_generation_aware_lowlevel_toolchain"))
+        XCTAssertTrue(script.contains("validate_managed_toolchain_marker"))
+        XCTAssertTrue(script.contains("Component payload changed the toolchain provenance marker bytes."))
     }
 
     func testVerifierChecksAppBundledControlTools() throws {
@@ -235,7 +276,7 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(script.contains("require_payload_entry \"$payload\" \"./Applications/NTFS Access.app/Contents/MacOS/newfs_ntfsaccess\""))
     }
 
-    func testFilesystemBundleMountHelperDelegatesThroughInstalledAppWrapper() throws {
+    func testFilesystemBundleMountHelperDelegatesThroughProtectedRuntime() throws {
         let script = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_pkg.sh"), encoding: .utf8)
         let validator = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/validate_filesystem_bundle.sh"), encoding: .utf8)
         let wrapperPath = repositoryRoot().appendingPathComponent("Packaging/Filesystems/ntfsaccess.fs/Contents/Resources/mount_ntfsaccess")
@@ -244,7 +285,7 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertFalse(script.contains(".build/release/mount_ntfsaccess"))
         XCTAssertTrue(script.contains("Library/Filesystems/ntfsaccess.fs/Contents/Resources/mount_ntfsaccess"))
         XCTAssertTrue(validator.contains("Contents/Resources/mount_ntfsaccess"))
-        XCTAssertTrue(validator.contains("/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp"))
+        XCTAssertTrue(validator.contains("/Library/NTFSAccess/PrivilegedRuntime/Contents/MacOS/NTFSMenuApp"))
         XCTAssertTrue(validator.contains("--mount-helper"))
         XCTAssertTrue(wrapper.contains("exec \"$APP_HELPER\" --mount-helper \"$@\""))
         XCTAssertTrue(script.contains("/usr/bin/install -m 755 \"$ROOT_DIR/Packaging/Filesystems/ntfsaccess.fs/Contents/Resources/mount_ntfsaccess\""))
@@ -263,18 +304,22 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertFalse(script.contains("NTFS Access Helper.app"))
     }
 
-    func testCLIExposesDestructiveNTFSPartitionCommand() throws {
+    func testCLIExposesFailClosedNTFSPartitionDryRun() throws {
         let source = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/ntfsaccessctl/main.swift"), encoding: .utf8)
         let partitionerSource = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/NTFSAccessCore/NTFSPartitioner.swift"), encoding: .utf8)
 
         XCTAssertTrue(source.contains("case \"partition-ntfs\""))
         XCTAssertTrue(source.contains("--yes-destroy"))
         XCTAssertTrue(source.contains("--confirm"))
+        XCTAssertTrue(source.contains("--dry-run"))
         XCTAssertTrue(source.contains("dryRunSummary(request: request)"))
-        XCTAssertTrue(source.contains("partition(request: request, confirmation: typedConfirmation)"))
+        XCTAssertTrue(source.contains("expectedSummary: summary"))
+        XCTAssertTrue(source.contains("confirmation: typedConfirmation"))
         XCTAssertTrue(partitionerSource.contains("Required confirmation"))
         XCTAssertTrue(partitionerSource.contains("Current partition map"))
         XCTAssertTrue(partitionerSource.contains("identity changed"))
+        XCTAssertTrue(partitionerSource.contains("Whole-disk NTFS partition execution is disabled"))
+        XCTAssertFalse(partitionerSource.contains("[\"partitionDisk\""))
         XCTAssertTrue(source.contains("This erases the whole disk"))
     }
 
@@ -282,8 +327,10 @@ final class PackagingMetadataTests: XCTestCase {
         let source = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/newfs_ntfsaccess/main.swift"), encoding: .utf8)
 
         XCTAssertTrue(source.contains("validateSafeFormatTarget"))
-        XCTAssertTrue(source.contains("NTFSACCESS_ALLOW_UNSAFE_NEWFS_TARGET"))
-        XCTAssertTrue(source.contains("external, writable partition"))
+        XCTAssertFalse(source.contains("NTFSACCESS_ALLOW_UNSAFE_NEWFS_TARGET"))
+        XCTAssertTrue(source.contains("unmounted, external, writable partition"))
+        XCTAssertTrue(source.contains("openStableFormatTarget"))
+        XCTAssertTrue(source.contains("target.inheritedPath"))
         XCTAssertFalse(source.contains("DevicePathResolver.diskGeometry(for: deviceArgument)\n        }\n\n        func run"))
     }
 
@@ -292,26 +339,47 @@ final class PackagingMetadataTests: XCTestCase {
         let postinstall = try String(contentsOf: repositoryRoot().appendingPathComponent("Packaging/Scripts/postinstall"), encoding: .utf8)
 
         XCTAssertTrue(preinstall.contains("stop_existing_menu_app"))
+        XCTAssertFalse(preinstall.contains("quiesce_existing_install"))
+        XCTAssertFalse(preinstall.contains("/sbin/umount \"$mount_point\""))
+        XCTAssertTrue(preinstall.contains("activate_rollback_service_for_payload"))
+        XCTAssertTrue(preinstall.contains("installer replaces candidate payload files"))
+        let uninstall = try String(contentsOf: repositoryRoot().appendingPathComponent("Packaging/Scripts/uninstall.sh"), encoding: .utf8)
+        XCTAssertTrue(uninstall.contains("quiesce_managed_mounts"))
+        XCTAssertTrue(uninstall.contains("/sbin/umount \"$mount_point\""))
+        XCTAssertTrue(uninstall.contains("stop_owned_ntfs3g_workers"))
         XCTAssertTrue(postinstall.contains("stop_existing_menu_app"))
         XCTAssertTrue(postinstall.contains("launchctl kickstart -k \"gui/$console_uid/com.ntfsaccess.menu\""))
-        XCTAssertTrue(preinstall.contains("done < <(/usr/bin/pgrep -f \"$menu_binary\" 2>/dev/null || true)"))
-        XCTAssertTrue(postinstall.contains("done < <(/usr/bin/pgrep -f \"$menu_binary\" 2>/dev/null || true)"))
+        XCTAssertTrue(postinstall.contains("[ \"$executable\" = \"$menu_binary\" ] || continue"))
+        XCTAssertFalse(postinstall.contains("pgrep -f \"$menu_binary\""))
+        XCTAssertTrue(postinstall.contains("remove_stale_livejob_support"))
     }
 
     func testPostinstallRepairsRootOwnedPrivacySensitivePathsBeforeDaemonBootstrap() throws {
         let postinstall = try String(contentsOf: repositoryRoot().appendingPathComponent("Packaging/Scripts/postinstall"), encoding: .utf8)
 
-        XCTAssertTrue(postinstall.contains("repair_privacy_sensitive_install_paths"))
+        XCTAssertTrue(postinstall.contains("repair_privileged_install_paths"))
         XCTAssertTrue(postinstall.contains("wait_for_service_unloaded"))
         XCTAssertTrue(postinstall.contains("bootstrap_system_service_with_retry"))
         XCTAssertTrue(postinstall.contains("APP_PATH=\"$(target_path \"/Applications/NTFS Access.app\")\""))
         XCTAssertTrue(postinstall.contains("TOOLCHAIN_ROOT=\"$(target_path \"/Library/NTFSAccess\")\""))
-        XCTAssertTrue(postinstall.contains("chown -R root:wheel \"$APP_PATH\""))
-        XCTAssertTrue(postinstall.contains("xattr -cr \"$APP_PATH\""))
-        XCTAssertTrue(postinstall.contains("chown root:wheel \"$DAEMON_PLIST\""))
+        XCTAssertTrue(postinstall.contains("PRIVILEGED_RUNTIME=\"$TOOLCHAIN_ROOT/PrivilegedRuntime\""))
+        XCTAssertTrue(postinstall.contains("validate_payload_tree_for_repair \"$root\" \"$description\""))
+        XCTAssertFalse(postinstall.contains("/usr/sbin/chown -R root:wheel \"$root\""))
+        XCTAssertTrue(postinstall.contains("/usr/bin/xattr -cr \"$root\""))
+        XCTAssertTrue(postinstall.contains("repair_file_mode \"$DAEMON_PLIST\" 644"))
+        XCTAssertTrue(postinstall.contains("/bin/launchctl bootout system \"$LIVEJOB_PLIST\""))
+        XCTAssertTrue(postinstall.contains("LEGACY_LIVE_TEST_SCRIPTS=("))
+        XCTAssertTrue(postinstall.contains("/bin/rmdir \"$LIVE_TESTS_ROOT\""))
+        XCTAssertFalse(postinstall.contains("/bin/rm -rf \"$LIVE_TESTS_ROOT\""))
+        XCTAssertFalse(postinstall.contains("LIVEJOB_STAGE"))
+        XCTAssertTrue(postinstall.contains("validate_runtime_bundle \"$PRIVILEGED_RUNTIME\""))
+        XCTAssertTrue(postinstall.contains("validate_daemon_plist \"$DAEMON_PLIST\" \"$PRIVILEGED_EXECUTABLE\""))
+        XCTAssertTrue(postinstall.contains("/usr/bin/cmp -s"))
+        XCTAssertTrue(postinstall.contains("verify_privileged_installation"))
+        XCTAssertFalse(postinstall.contains("bootstrap_system_service_with_retry com.ntfsaccess.livejob"))
         XCTAssertLessThan(
-            try XCTUnwrap(postinstall.range(of: "repair_privacy_sensitive_install_paths")?.lowerBound),
-            try XCTUnwrap(postinstall.range(of: "bootstrap_system_service_with_retry com.ntfsaccess.mountd \"$DAEMON_PLIST\"")?.lowerBound)
+            try XCTUnwrap(postinstall.range(of: "\nrepair_privileged_install_paths\n")?.lowerBound),
+            try XCTUnwrap(postinstall.range(of: "\nif bootout_system_service com.ntfsaccess.mountd \"$DAEMON_PLIST\"; then")?.lowerBound)
         )
     }
 
@@ -502,7 +570,7 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(script.contains("could not preserve Finder metadata"))
     }
 
-    func testStandaloneFinderMetadataProbeIsPackagedForLiveValidation() throws {
+    func testStandaloneFinderMetadataProbeRemainsDevelopmentOnly() throws {
         let probe = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/live_ntfs_finder_metadata_probe.sh"), encoding: .utf8)
         let packageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_pkg.sh"), encoding: .utf8)
         let supportInstallScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/install_live_job_support.sh"), encoding: .utf8)
@@ -518,13 +586,13 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertFalse(probe.contains("[[ \"$SOURCE_QUARANTINE\" == \"$DEST_QUARANTINE\" ]]"))
         XCTAssertFalse(probe.contains("create_finder_info_blob |"))
         XCTAssertTrue(probe.contains("/bin/cp -R"))
-        XCTAssertTrue(packageScript.contains("live_ntfs_finder_metadata_probe.sh"))
+        XCTAssertFalse(packageScript.contains("live_ntfs_finder_metadata_probe.sh"))
         XCTAssertTrue(supportInstallScript.contains("live_ntfs_finder_metadata_probe.sh"))
         XCTAssertTrue(stageScript.contains("live_ntfs_finder_metadata_probe.sh"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_finder_metadata_probe.sh"))
+        XCTAssertFalse(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_finder_metadata_probe.sh"))
     }
 
-    func testDownloadsFolderCopyProbeIsPackagedForPlainManualCopyRegression() throws {
+    func testDownloadsFolderCopyProbeRemainsDevelopmentOnly() throws {
         let probe = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/live_ntfs_downloads_copy_probe.sh"), encoding: .utf8)
         let packageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_pkg.sh"), encoding: .utf8)
         let supportInstallScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/install_live_job_support.sh"), encoding: .utf8)
@@ -539,13 +607,13 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(probe.contains("/usr/bin/diff -qr \"$expected\" \"$actual\""))
         XCTAssertTrue(probe.contains("NTFSAccess_downloads_copy_probe_$STAMP"))
         XCTAssertFalse(probe.contains("rm -rf \"$DEST_ROOT\""))
-        XCTAssertTrue(packageScript.contains("live_ntfs_downloads_copy_probe.sh"))
+        XCTAssertFalse(packageScript.contains("live_ntfs_downloads_copy_probe.sh"))
         XCTAssertTrue(supportInstallScript.contains("live_ntfs_downloads_copy_probe.sh"))
         XCTAssertTrue(stageScript.contains("live_ntfs_downloads_copy_probe.sh"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_downloads_copy_probe.sh"))
+        XCTAssertFalse(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_downloads_copy_probe.sh"))
     }
 
-    func testFinderWorkflowProbeIsPackagedForTrashAndPDFRegression() throws {
+    func testFinderWorkflowProbeRemainsDevelopmentOnly() throws {
         let probe = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/live_ntfs_finder_workflow_probe.sh"), encoding: .utf8)
         let packageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_pkg.sh"), encoding: .utf8)
         let supportInstallScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/install_live_job_support.sh"), encoding: .utf8)
@@ -562,10 +630,10 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(probe.contains("run_with_timeout 180 /bin/cp -R"))
         XCTAssertFalse(probe.contains("head -z"))
         XCTAssertTrue(probe.contains("export VOLUMES LINE MODE MOUNT_POINT NAME"))
-        XCTAssertTrue(packageScript.contains("live_ntfs_finder_workflow_probe.sh"))
+        XCTAssertFalse(packageScript.contains("live_ntfs_finder_workflow_probe.sh"))
         XCTAssertTrue(supportInstallScript.contains("live_ntfs_finder_workflow_probe.sh"))
         XCTAssertTrue(stageScript.contains("live_ntfs_finder_workflow_probe.sh"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_finder_workflow_probe.sh"))
+        XCTAssertFalse(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_finder_workflow_probe.sh"))
     }
 
     func testUserValidationBatchRunsFinderWorkflowBeforeBroadStress() throws {
@@ -591,7 +659,7 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(script.contains("record_validator_failure \"filename-matrix:$id\""))
     }
 
-    func testMetadataPackageMatrixIsPackagedForFinderMetadataAndPackageCoverage() throws {
+    func testMetadataPackageMatrixRemainsDevelopmentOnly() throws {
         let probe = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/live_ntfs_metadata_package_matrix.sh"), encoding: .utf8)
         let packageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_pkg.sh"), encoding: .utf8)
         let supportInstallScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/install_live_job_support.sh"), encoding: .utf8)
@@ -616,13 +684,13 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(probe.contains("/usr/bin/shasum -a 256"))
         XCTAssertTrue(probe.contains("/sbin/md5 -q"))
         XCTAssertTrue(probe.contains(".Trashes/$(/usr/bin/id -u)"))
-        XCTAssertTrue(packageScript.contains("live_ntfs_metadata_package_matrix.sh"))
+        XCTAssertFalse(packageScript.contains("live_ntfs_metadata_package_matrix.sh"))
         XCTAssertTrue(supportInstallScript.contains("live_ntfs_metadata_package_matrix.sh"))
         XCTAssertTrue(stageScript.contains("live_ntfs_metadata_package_matrix.sh"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_metadata_package_matrix.sh"))
+        XCTAssertFalse(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_metadata_package_matrix.sh"))
     }
 
-    func testFilenameMatrixIsPackagedForFilenameEdgeCoverage() throws {
+    func testFilenameMatrixRemainsDevelopmentOnly() throws {
         let probe = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/live_ntfs_filename_matrix.sh"), encoding: .utf8)
         let packageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_pkg.sh"), encoding: .utf8)
         let supportInstallScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/install_live_job_support.sh"), encoding: .utf8)
@@ -646,13 +714,13 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(probe.contains("observe_normalization_collision"))
         XCTAssertTrue(probe.contains("/usr/bin/shasum -a 256"))
         XCTAssertTrue(probe.contains("/sbin/md5 -q"))
-        XCTAssertTrue(packageScript.contains("live_ntfs_filename_matrix.sh"))
+        XCTAssertFalse(packageScript.contains("live_ntfs_filename_matrix.sh"))
         XCTAssertTrue(supportInstallScript.contains("live_ntfs_filename_matrix.sh"))
         XCTAssertTrue(stageScript.contains("live_ntfs_filename_matrix.sh"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_filename_matrix.sh"))
+        XCTAssertFalse(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_filename_matrix.sh"))
     }
 
-    func testFormatMatrixProbeIsPackagedAndReadOnlyInventoryOnly() throws {
+    func testFormatMatrixProbeRemainsDevelopmentOnlyAndReadOnlyInventoryOnly() throws {
         let probe = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/live_ntfs_format_matrix_probe.sh"), encoding: .utf8)
         let packageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_pkg.sh"), encoding: .utf8)
         let supportInstallScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/install_live_job_support.sh"), encoding: .utf8)
@@ -690,16 +758,16 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertFalse(probe.contains("ntfs-3g.probe"))
         XCTAssertFalse(probe.contains("assert_mount_root_user_accessible"))
         XCTAssertFalse(probe.contains("signed-in user cannot write mount root"))
-        XCTAssertTrue(packageScript.contains("live_ntfs_format_matrix_probe.sh"))
+        XCTAssertFalse(packageScript.contains("live_ntfs_format_matrix_probe.sh"))
         XCTAssertTrue(supportInstallScript.contains("live_ntfs_format_matrix_probe.sh"))
         XCTAssertTrue(stageScript.contains("live_ntfs_format_matrix_probe.sh"))
         XCTAssertTrue(stageScript.contains("/bin/bash '$STAGE_SCRIPTS/live_ntfs_format_matrix_probe.sh' --all"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_format_matrix_probe.sh"))
+        XCTAssertFalse(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_format_matrix_probe.sh"))
         XCTAssertFalse(userBatch.contains("live_ntfs_format_matrix_probe.sh"))
         XCTAssertFalse(adminBatch.contains("live_ntfs_format_matrix_probe.sh"))
     }
 
-    func testSpecialFeatureProbeIsPackagedAndCopyOutOnly() throws {
+    func testSpecialFeatureProbeRemainsDevelopmentOnlyAndCopyOutOnly() throws {
         let probe = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/live_ntfs_special_feature_probe.sh"), encoding: .utf8)
         let packageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_pkg.sh"), encoding: .utf8)
         let supportInstallScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/install_live_job_support.sh"), encoding: .utf8)
@@ -738,11 +806,11 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertFalse(probe.contains("ntfs-3g.probe"))
         XCTAssertFalse(probe.contains("assert_mount_root_user_accessible"))
         XCTAssertFalse(probe.contains("signed-in user cannot write mount root"))
-        XCTAssertTrue(packageScript.contains("live_ntfs_special_feature_probe.sh"))
+        XCTAssertFalse(packageScript.contains("live_ntfs_special_feature_probe.sh"))
         XCTAssertTrue(supportInstallScript.contains("live_ntfs_special_feature_probe.sh"))
         XCTAssertTrue(stageScript.contains("live_ntfs_special_feature_probe.sh"))
         XCTAssertTrue(stageScript.contains("/bin/bash '$STAGE_SCRIPTS/live_ntfs_special_feature_probe.sh' /Volumes/EXPECTED_VOLUME_NAME"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_special_feature_probe.sh"))
+        XCTAssertFalse(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_special_feature_probe.sh"))
         XCTAssertFalse(userBatch.contains("live_ntfs_special_feature_probe.sh"))
         XCTAssertFalse(adminBatch.contains("live_ntfs_special_feature_probe.sh"))
     }
@@ -1015,24 +1083,17 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(script.contains("with administrator privileges"))
     }
 
-    func testPromptSafeLiveJobRunnerIsPackagedIntoApplicationSupport() throws {
+    func testProductionPackageExcludesLiveJobSupport() throws {
         let packageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_pkg.sh"), encoding: .utf8)
         let verifier = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/verify_install.sh"), encoding: .utf8)
 
-        XCTAssertTrue(packageScript.contains("live_job_runner.sh"))
-        XCTAssertTrue(packageScript.contains("$PKGROOT/Library/Application Support/NTFSAccess/live_job_runner.sh"))
-        XCTAssertTrue(packageScript.contains("$PKGROOT/Library/Application Support/NTFSAccess/live-tests/scripts"))
-        XCTAssertTrue(packageScript.contains("Packaging/LaunchDaemons/com.ntfsaccess.livejob.plist"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live_job_runner.sh"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/run_live_multi_device_admin_batch.sh"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/run_live_user_validation_batch.sh"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/run_live_deadline_guarded_stress.sh"))
+        XCTAssertFalse(packageScript.contains("live_job_runner.sh"))
+        XCTAssertFalse(packageScript.contains("$PKGROOT/Library/Application Support/NTFSAccess/live-tests"))
+        XCTAssertFalse(packageScript.contains("Packaging/LaunchDaemons/com.ntfsaccess.livejob.plist"))
+        XCTAssertTrue(verifier.contains("require_payload_excluded"))
+        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/"))
         XCTAssertTrue(verifier.contains("/Library/LaunchDaemons/com.ntfsaccess.livejob.plist"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_overnight_stress.sh"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_metadata_package_matrix.sh"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_filename_matrix.sh"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_guided_unplug_replug.sh"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_guided_sleep_wake.sh"))
+        XCTAssertTrue(verifier.contains("require_removed_path \"$target_root\" \"/Library/Application Support/NTFSAccess/live_job_runner.sh\""))
     }
 
     func testLiveJobRunnerUsesSharedStagingAndDoesNotTriggerNestedAuthPrompts() throws {
@@ -1064,37 +1125,29 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertFalse(runner.localizedCaseInsensitiveContains("osascript"))
         XCTAssertFalse(runner.localizedCaseInsensitiveContains("security "))
         XCTAssertFalse(runner.localizedCaseInsensitiveContains("keychain"))
-        XCTAssertFalse(runner.contains("/Users/weimingchen/Documents"))
+        XCTAssertNil(runner.range(of: #"/Users/[^/]+/Documents"#, options: .regularExpression))
     }
 
-    func testCLIExposesPromptReductionLiveJobCommands() throws {
+    func testCLIExcludesRemovedLiveJobCommands() throws {
         let source = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/ntfsaccessctl/main.swift"), encoding: .utf8)
 
-        XCTAssertTrue(source.contains("case \"preflight-live\""))
-        XCTAssertTrue(source.contains("case \"stage-live-job\""))
-        XCTAssertTrue(source.contains("case \"live-job-status\""))
         XCTAssertTrue(source.contains("case \"retry-mounts\""))
-        XCTAssertTrue(source.contains("runPreflightLive"))
-        XCTAssertTrue(source.contains("runStageLiveJob"))
-        XCTAssertTrue(source.contains("runLiveJobStatus"))
         XCTAssertTrue(source.contains("runRetryMounts"))
-        XCTAssertTrue(source.contains("Shared user-session validator"))
-        XCTAssertTrue(source.contains("run_live_user_validation_batch.sh"))
-        XCTAssertTrue(source.contains("--start"))
         XCTAssertTrue(source.contains("retry-mounts [--wait]"))
-        XCTAssertTrue(source.contains("--large-file-mib"))
-        XCTAssertTrue(source.contains("--random-file-count"))
-        XCTAssertTrue(source.contains("--random-file-mib"))
-        XCTAssertTrue(source.contains("--multi-source-mib"))
-        XCTAssertTrue(source.contains("NTFSACCESS_LARGE_FILE_MIB=\\(largeFileMiB)"))
-        XCTAssertTrue(source.contains("NTFSACCESS_MULTI_SOURCE_MIB=\\(multiSourceMiB)"))
-        XCTAssertTrue(source.contains("triggerLiveJob"))
-        XCTAssertTrue(source.contains("setSharedDirectoryPermissionsIfOwned(path: stagedRoot.path"))
-        XCTAssertTrue(source.contains("geteuid() == 0"))
-        XCTAssertTrue(source.contains("owner.uint32Value == geteuid()"))
-        XCTAssertTrue(source.contains("retryMountsSync"))
-        XCTAssertTrue(source.contains("live-job.trigger"))
-        XCTAssertTrue(source.contains("/Users/Shared/NTFSAccessLiveBatch"))
+
+        let obsoleteTokens = [
+            "preflight-live",
+            "stage-live-job",
+            "live-job-status",
+            "runPreflightLive",
+            "runStageLiveJob",
+            "runLiveJobStatus",
+            "triggerLiveJob",
+            "live_job_runner.sh"
+        ]
+        for token in obsoleteTokens {
+            XCTAssertFalse(source.contains(token), "Removed CLI token remains: \(token)")
+        }
     }
 
     func testCLIExposesDurabilityModeAndStatusWarnings() throws {
@@ -1103,7 +1156,7 @@ final class PackagingMetadataTests: XCTestCase {
         let clientSource = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/NTFSAccessShared/XPCClient.swift"), encoding: .utf8)
 
         XCTAssertTrue(source.contains("case \"durability\""))
-        XCTAssertTrue(source.contains("durability [status|performance|conservative]"))
+        XCTAssertTrue(source.contains("durability [status|performance|balanced|conservative]"))
         XCTAssertTrue(source.contains("durabilityMode=\\(state.durabilityModeRawValue)"))
         XCTAssertTrue(source.contains("lastWarning=\\(state.lastWarning)"))
         XCTAssertTrue(source.contains("setDurabilityModeSync(.conservative)"))
@@ -1148,12 +1201,19 @@ final class PackagingMetadataTests: XCTestCase {
 
         XCTAssertTrue(protocolSource.contains("Read-only status calls"))
         XCTAssertTrue(protocolSource.contains("Mutating calls"))
+        let listenerCreation = try XCTUnwrap(daemonSource.range(of: "let listener = NSXPCListener(machServiceName:"))
+        let requirementSetup = try XCTUnwrap(daemonSource.range(of: "listener.setConnectionCodeSigningRequirement(requirement)"))
+        let delegateSetup = try XCTUnwrap(daemonSource.range(of: "listener.delegate = service"))
+        XCTAssertLessThan(listenerCreation.lowerBound, requirementSetup.lowerBound)
+        XCTAssertLessThan(requirementSetup.lowerBound, delegateSetup.lowerBound)
+        XCTAssertTrue(daemonSource.contains("XPCClientCodeSigningRequirement.installedRequirement()"))
         XCTAssertTrue(daemonSource.contains("connection.exportedObject = MountdXPCSession("))
         XCTAssertTrue(daemonSource.contains("XPCClientIdentity(connection: connection)"))
         XCTAssertTrue(daemonSource.contains("connection.effectiveUserIdentifier"))
         XCTAssertTrue(daemonSource.contains("connection.effectiveGroupIdentifier"))
         XCTAssertTrue(daemonSource.contains("MutatingXPCAuthorizer"))
-        XCTAssertTrue(daemonSource.contains("requires root, the signed-in console user, or an admin user"))
+        XCTAssertTrue(daemonSource.contains("command-line mutations require root"))
+        XCTAssertTrue(daemonSource.contains("detailed state is restricted to root or the signed-in console user"))
         XCTAssertTrue(daemonSource.contains("XPCMutationRateLimiter"))
         XCTAssertTrue(daemonSource.contains("Rate limited:"))
         XCTAssertTrue(daemonSource.contains("case setDurabilityMode"))
@@ -1214,8 +1274,9 @@ final class PackagingMetadataTests: XCTestCase {
         )
     }
 
-    func testNoPasswordLiveJobDaemonRunsInstalledRunnerOnlyOnSharedTrigger() throws {
+    func testLegacyLiveJobSupportIsRemovedByProductionLifecycle() throws {
         let plist = try readPlist("Packaging/LaunchDaemons/com.ntfsaccess.livejob.plist")
+        let preinstall = try String(contentsOf: repositoryRoot().appendingPathComponent("Packaging/Scripts/preinstall"), encoding: .utf8)
         let postinstall = try String(contentsOf: repositoryRoot().appendingPathComponent("Packaging/Scripts/postinstall"), encoding: .utf8)
         let uninstall = try String(contentsOf: repositoryRoot().appendingPathComponent("Packaging/Scripts/uninstall.sh"), encoding: .utf8)
 
@@ -1233,21 +1294,50 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertEqual(environment["NTFSACCESS_FORCE_SKIP_INSTALL"], "1")
         XCTAssertEqual(environment["NTFSACCESS_REQUIRE_LIVEJOB_TRIGGER"], "1")
 
-        XCTAssertTrue(postinstall.contains("com.ntfsaccess.livejob.plist"))
-        XCTAssertTrue(postinstall.contains("bootstrap_system_service_with_retry com.ntfsaccess.livejob \"$LIVEJOB_PLIST\""))
-        XCTAssertTrue(postinstall.contains("prepare_livejob_directory \"$LIVEJOB_STAGE\" 755"))
-        XCTAssertTrue(postinstall.contains("prepare_livejob_directory \"$LIVEJOB_STAGE/requests\" 1777"))
-        XCTAssertTrue(postinstall.contains("prepare_livejob_directory \"$LIVEJOB_STAGE/logs\" 755"))
-        XCTAssertTrue(postinstall.contains("consume_stale_live_job_trigger"))
-        XCTAssertTrue(postinstall.contains("rm -f \"$LIVEJOB_STAGE/requests/live-job.trigger\""))
+        XCTAssertFalse(preinstall.contains("remove_stale_livejob_support"))
+        XCTAssertTrue(postinstall.contains("remove_stale_livejob_support"))
+        XCTAssertTrue(postinstall.contains("for path in \\\n    \"$LIVEJOB_PLIST\""))
+        XCTAssertTrue(postinstall.contains("\"${LEGACY_LIVE_TEST_SCRIPTS[@]}\"; do"))
+        XCTAssertTrue(postinstall.contains("/bin/rmdir \"$LIVE_TESTS_SCRIPTS_ROOT\""))
+        XCTAssertTrue(postinstall.contains("/bin/rmdir \"$LIVE_TESTS_ROOT\""))
+        XCTAssertFalse(postinstall.contains("rm -rf \"$LIVE_TESTS_ROOT\""))
+        for scriptName in [
+            "live_multi_device_admin_batch.sh",
+            "live_ntfs_downloads_copy_probe.sh",
+            "live_ntfs_filename_matrix.sh",
+            "live_ntfs_filesystem_soak.sh",
+            "live_ntfs_finder_metadata_probe.sh",
+            "live_ntfs_finder_workflow_probe.sh",
+            "live_ntfs_format_matrix_probe.sh",
+            "live_ntfs_full_validation.sh",
+            "live_ntfs_guided_sleep_wake.sh",
+            "live_ntfs_guided_unplug_replug.sh",
+            "live_ntfs_metadata_package_matrix.sh",
+            "live_ntfs_multi_volume_flow.sh",
+            "live_ntfs_overnight_stress.sh",
+            "live_ntfs_performance_probe.sh",
+            "live_ntfs_remount_churn.sh",
+            "live_ntfs_special_feature_probe.sh",
+            "run_live_apfs_restore_guard.sh",
+            "run_live_deadline_guarded_stress.sh",
+            "run_live_multi_device_admin_batch.sh",
+            "run_live_two_physical_admin_setup.sh",
+            "run_live_two_physical_user_stress.sh",
+            "run_live_user_validation_batch.sh"
+        ] {
+            XCTAssertTrue(postinstall.contains("$LIVE_TESTS_SCRIPTS_ROOT/\(scriptName)"), scriptName)
+        }
+        XCTAssertFalse(postinstall.contains("LIVEJOB_STAGE"))
+        XCTAssertFalse(postinstall.contains("bootstrap_system_service_with_retry com.ntfsaccess.livejob"))
+        XCTAssertFalse(postinstall.contains("prepare_livejob_directory"))
+        XCTAssertFalse(postinstall.contains("consume_stale_live_job_trigger"))
         XCTAssertLessThan(
-            try XCTUnwrap(postinstall.range(of: "consume_stale_live_job_trigger")?.lowerBound),
-            try XCTUnwrap(postinstall.range(of: "bootstrap_system_service_with_retry com.ntfsaccess.livejob \"$LIVEJOB_PLIST\"")?.lowerBound)
+            try XCTUnwrap(postinstall.range(of: "remove_stale_livejob_support || recover_install_failure 1")?.lowerBound),
+            try XCTUnwrap(postinstall.range(of: "write_upgrade_transaction_value state candidate-active")?.lowerBound)
         )
-        XCTAssertTrue(postinstall.contains("chown root:wheel \"$path\""))
         XCTAssertFalse(postinstall.contains("chmod 777"))
         XCTAssertFalse(postinstall.contains("chmod 666"))
-        XCTAssertFalse(postinstall.contains("touch \"$LIVEJOB_STAGE/live-job.trigger\""))
+        XCTAssertFalse(postinstall.contains("live-job.trigger"))
         XCTAssertTrue(uninstall.contains("com.ntfsaccess.livejob.plist"))
         XCTAssertTrue(uninstall.contains("launchctl bootout system \"$LIVEJOB_PLIST\""))
     }
@@ -1281,7 +1371,7 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertFalse(script.contains("NTFS Access.app\" \"$"))
     }
 
-    func testGuidedPhysicalLifecycleValidatorsArePackagedAndInteractiveOnly() throws {
+    func testGuidedPhysicalLifecycleValidatorsRemainDevelopmentOnlyAndInteractive() throws {
         let replug = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/live_ntfs_guided_unplug_replug.sh"), encoding: .utf8)
         let sleepWake = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/live_ntfs_guided_sleep_wake.sh"), encoding: .utf8)
         let packageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_pkg.sh"), encoding: .utf8)
@@ -1306,10 +1396,10 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(replug.contains("Replug the same physical NTFS drive now"))
         XCTAssertTrue(sleepWake.contains("pmset sleepnow"))
         XCTAssertTrue(sleepWake.contains("Sleep the Mac now, wake it"))
-        XCTAssertTrue(packageScript.contains("live_ntfs_guided_unplug_replug.sh"))
-        XCTAssertTrue(packageScript.contains("live_ntfs_guided_sleep_wake.sh"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_guided_unplug_replug.sh"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_guided_sleep_wake.sh"))
+        XCTAssertFalse(packageScript.contains("live_ntfs_guided_unplug_replug.sh"))
+        XCTAssertFalse(packageScript.contains("live_ntfs_guided_sleep_wake.sh"))
+        XCTAssertFalse(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_guided_unplug_replug.sh"))
+        XCTAssertFalse(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_guided_sleep_wake.sh"))
     }
 
     func testLiveJobRunnerValidatesRootConsumedRequestsAndCreatesSafeLogs() throws {
@@ -1339,11 +1429,9 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertFalse(runner.contains("chmod -R a+rX \"$STAGE_ROOT\""))
         XCTAssertFalse(runner.contains("chmod 777"))
         XCTAssertFalse(runner.contains("chmod 666"))
-        XCTAssertTrue(cliSource.contains("appendingPathComponent(\"requests\", isDirectory: true)"))
-        XCTAssertTrue(cliSource.contains("0o1777"))
-        XCTAssertTrue(cliSource.contains("[\"644\", configURL.path]"))
-        XCTAssertTrue(cliSource.contains("[\"644\", triggerURL.path]"))
-        XCTAssertFalse(cliSource.contains("FileManager.default.createFile(\n                atPath: requestRoot.appendingPathComponent(\"live-job.trigger\").path"))
+        XCTAssertFalse(cliSource.contains("appendingPathComponent(\"requests\", isDirectory: true)"))
+        XCTAssertFalse(cliSource.contains("live-job.trigger"))
+        XCTAssertFalse(cliSource.contains("stage-live-job"))
         XCTAssertTrue(stageScript.contains("REQUEST_ROOT=\"$STAGE_ROOT/requests\""))
         XCTAssertTrue(stageScript.contains("chmod 1777 \"$REQUEST_ROOT\""))
         XCTAssertFalse(stageScript.contains("chmod 777"))
@@ -1564,12 +1652,12 @@ final class PackagingMetadataTests: XCTestCase {
         }
     }
 
-    func testPerformanceProbeIsPackagedForLiveValidation() throws {
+    func testPerformanceProbeRemainsDevelopmentOnly() throws {
         let packageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_pkg.sh"), encoding: .utf8)
         let verifier = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/verify_install.sh"), encoding: .utf8)
 
-        XCTAssertTrue(packageScript.contains("live_ntfs_performance_probe.sh"))
-        XCTAssertTrue(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_performance_probe.sh"))
+        XCTAssertFalse(packageScript.contains("live_ntfs_performance_probe.sh"))
+        XCTAssertFalse(verifier.contains("/Library/Application Support/NTFSAccess/live-tests/scripts/live_ntfs_performance_probe.sh"))
     }
 
     func testPerformanceProbeUsesIntegrityChecksCapsTimeoutsAndSummaryPath() throws {

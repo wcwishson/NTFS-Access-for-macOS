@@ -22,5 +22,17 @@
     <key>BundleOverwriteAction</key>
     <string>upgrade</string>
   </dict>
+  <dict>
+    <key>RootRelativeBundlePath</key>
+    <string>Library/NTFSAccess/PrivilegedRuntime</string>
+    <key>BundleIsRelocatable</key>
+    <false/>
+    <key>BundleHasStrictIdentifier</key>
+    <true/>
+    <key>BundleIsVersionChecked</key>
+    <false/>
+    <key>BundleOverwriteAction</key>
+    <string>upgrade</string>
+  </dict>
 </array>
 </plist>

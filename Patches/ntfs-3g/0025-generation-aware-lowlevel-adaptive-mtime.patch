@@ -1,0 +1,282 @@
+--- a/src/lowntfs-3g.c
++++ b/src/lowntfs-3g.c
+@@ -148,13 +148,17 @@
+ #define ATTR_TIMEOUT (ctx->ro ? TIMEOUT_RO : 10.0)
+ #define ENTRY_TIMEOUT (ctx->ro ? TIMEOUT_RO : 10.0)
+ #else /* KERNELACLS */
+-#define ATTR_TIMEOUT (ctx->ro ? TIMEOUT_RO : \
+-	(ctx->vol->secure_flags & (1 << SECURITY_DEFAULT) ? 10.0 : 0.0))
+-#define ENTRY_TIMEOUT (ctx->ro ? TIMEOUT_RO : \
+-	(ctx->vol->secure_flags & (1 << SECURITY_DEFAULT) ? 10.0 : 0.0))
++#define ATTR_TIMEOUT (ctx->ro ? TIMEOUT_RO : 10.0)
++#define ENTRY_TIMEOUT (ctx->ro ? TIMEOUT_RO : 10.0)
+ #endif /* KERNELACLS */
+ #endif /* defined(__sun) && defined (__SVR4) */
+ #endif /* !CACHEING */
++
++static __inline__ unsigned long ntfs_fuse_generation(u16 sequence)
++{
++	return sequence ? sequence : 1;
++}
++
+ #define GHOSTLTH 40 /* max length of a ghost file name - see ghostformat */
+ 
+ 		/* sometimes the kernel cannot check access */
+@@ -218,6 +222,9 @@
+ 	fuse_ino_t ino;
+ 	fuse_ino_t parent;
+ 	int state;
++	BOOL adaptive_mtime;
++	BOOL adaptive_mtime_seen_write;
++	BOOL adaptive_mtime_dirty;
+ #ifndef DISABLE_PLUGINS
+ 	struct fuse_file_info fi;
+ #endif /* DISABLE_PLUGINS */
+@@ -231,6 +238,22 @@
+ 	CLOSE_REPARSE = 16
+ };
+ 
++#define NTFSACCESS_ADAPTIVE_MTIME_DELAY 10000000LL
++
++#ifndef NTFSACCESS_ADAPTIVE_MTIME_MODE
++#define NTFSACCESS_ADAPTIVE_MTIME_MODE 1
++#endif
++
++#if NTFSACCESS_ADAPTIVE_MTIME_MODE == 2
++static const char ntfsaccess_lowlevel_adaptive_mtime_marker[]
++	__attribute__((used)) =
++		"NTFSAccessLowLevelAdaptiveMtime=existing-open-v1";
++#else
++static const char ntfsaccess_lowlevel_adaptive_mtime_marker[]
++	__attribute__((used)) =
++		"NTFSAccessLowLevelAdaptiveMtime=inactive-control";
++#endif
++
+ enum RM_TYPES {
+ 	RM_LINK,
+ 	RM_DIR,
+@@ -323,6 +346,29 @@
+ 	ntfs_inode_update_times(ni, mask);
+ }
+ 
++static void ntfsaccess_lowlevel_adaptive_mtime_record_write(
++		struct open_file *of, ntfs_inode *ni)
++{
++	if (!of->adaptive_mtime_seen_write
++	    || (sle64_to_cpu(ntfs_current_time())
++		- sle64_to_cpu(ni->last_data_change_time))
++			> NTFSACCESS_ADAPTIVE_MTIME_DELAY) {
++		ntfs_fuse_update_times(ni, NTFS_UPDATE_MCTIME);
++		of->adaptive_mtime_seen_write = TRUE;
++		of->adaptive_mtime_dirty = FALSE;
++	} else
++		of->adaptive_mtime_dirty = TRUE;
++}
++
++static void ntfsaccess_lowlevel_adaptive_mtime_flush(
++		struct open_file *of, ntfs_inode *ni)
++{
++	if (of->adaptive_mtime_dirty) {
++		ntfs_fuse_update_times(ni, NTFS_UPDATE_MCTIME);
++		of->adaptive_mtime_dirty = FALSE;
++	}
++}
++
+ static s64 ntfs_get_nr_free_mft_records(ntfs_volume *vol)
+ {
+ 	ntfs_attr *na = vol->mftbmp_na;
+@@ -1012,7 +1058,8 @@
+ 	ni = ntfs_inode_open(ctx->vol, pentry->ino);
+ 	if (ni) {
+ 		if (!ntfs_fuse_getstat(scx, ni, &pentry->attr)) {
+-			pentry->generation = 1;
++			pentry->generation = ntfs_fuse_generation(
++				le16_to_cpu(ni->mrec->sequence_number));
+ 			pentry->attr_timeout = ATTR_TIMEOUT;
+ 			pentry->entry_timeout = ENTRY_TIMEOUT;
+ 			ok = TRUE;
+@@ -1604,6 +1651,7 @@
+ 	ntfs_inode *ni;
+ 	ntfs_attr *na = NULL;
+ 	struct open_file *of;
++	BOOL adaptive_mtime = FALSE;
+ 	int state = 0;
+ 	int res = 0;
+ #if !KERNELPERMS | (POSIXACLS & !KERNELACLS)
+@@ -1662,12 +1710,15 @@
+ 			    && (ni->flags & FILE_ATTR_ENCRYPTED))
+ 				state |= CLOSE_ENCRYPTED;
+ #endif /* HAVE_SETXATTR */
+-		/* mark a future need to update the mtime */
+-			if (ctx->dmtime)
+-				state |= CLOSE_DMTIME;
+-			/* deny opening metadata files for writing */
+-			if (ino < FILE_first_user)
+-				res = -EPERM;
++			/* mark a future need to update the mtime */
++				if (ctx->dmtime)
++					state |= CLOSE_DMTIME;
++				/* deny opening metadata files for writing */
++				if (ino < FILE_first_user)
++					res = -EPERM;
++				else if (NTFSACCESS_ADAPTIVE_MTIME_MODE == 2
++				    && !ctx->dmtime)
++					adaptive_mtime = TRUE;
+ 		}
+ 		ntfs_attr_close(na);
+ close:
+@@ -1679,8 +1730,11 @@
+ 		of = (struct open_file*)malloc(sizeof(struct open_file));
+ 		if (of) {
+ 			of->parent = 0;
+-			of->ino = ino;
+-			of->state = state;
++				of->ino = ino;
++				of->state = state;
++				of->adaptive_mtime = adaptive_mtime;
++				of->adaptive_mtime_seen_write = FALSE;
++				of->adaptive_mtime_dirty = FALSE;
+ #ifndef DISABLE_PLUGINS
+ 			memcpy(&of->fi, fi, sizeof(struct fuse_file_info));
+ #endif /* DISABLE_PLUGINS */
+@@ -1794,12 +1848,15 @@
+ 
+ static void ntfs_fuse_write(fuse_req_t req, fuse_ino_t ino, const char *buf, 
+ 			size_t size, off_t offset,
+-			struct fuse_file_info *fi __attribute__((unused)))
++			struct fuse_file_info *fi)
+ {
+ 	ntfs_inode *ni = NULL;
+ 	ntfs_attr *na = NULL;
++	struct open_file *of;
+ 	int res, total = 0;
+ 
++	of = (struct open_file*)(long)fi->fh;
++
+ 	ni = ntfs_inode_open(ctx->vol, INODE(ino));
+ 	if (!ni) {
+ 		res = -errno;
+@@ -1809,9 +1866,6 @@
+ #ifndef DISABLE_PLUGINS
+ 		const plugin_operations_t *ops;
+ 		REPARSE_POINT *reparse;
+-		struct open_file *of;
+-
+-		of = (struct open_file*)(long)fi->fh;
+ 		res = CALL_REPARSE_PLUGIN(ni, write, buf, size, offset,
+ 								&of->fi);
+ 		if (res >= 0) {
+@@ -1841,11 +1895,17 @@
+ #ifndef DISABLE_PLUGINS 
+ stamps :
+ #endif /* DISABLE_PLUGINS */
+-	if ((res > 0)
+-	    && (!ctx->dmtime
+-		|| (sle64_to_cpu(ntfs_current_time())
+-		     - sle64_to_cpu(ni->last_data_change_time)) > ctx->dmtime))
+-		ntfs_fuse_update_times(ni, NTFS_UPDATE_MCTIME);
++	if (res > 0) {
++		if (ctx->dmtime) {
++			if ((sle64_to_cpu(ntfs_current_time())
++			     - sle64_to_cpu(ni->last_data_change_time)) > ctx->dmtime)
++				ntfs_fuse_update_times(ni, NTFS_UPDATE_MCTIME);
++		} else if (of && of->adaptive_mtime
++			&& !(ni->flags & FILE_ATTR_REPARSE_POINT))
++			ntfsaccess_lowlevel_adaptive_mtime_record_write(of, ni);
++		else
++			ntfs_fuse_update_times(ni, NTFS_UPDATE_MCTIME);
++	}
+ exit:
+ 	if (na)
+ 		ntfs_attr_close(na);
+@@ -2495,7 +2555,8 @@
+ 			ntfs_inode_update_mbsname(dir_ni, name, ni->mft_no);
+ 			NInoSetDirty(ni);
+ 			e->ino = ni->mft_no;
+-			e->generation = 1;
++			e->generation = ntfs_fuse_generation(
++				le16_to_cpu(ni->mrec->sequence_number));
+ 			e->attr_timeout = ATTR_TIMEOUT;
+ 			e->entry_timeout = ENTRY_TIMEOUT;
+ 			res = ntfs_fuse_getstat(&security, ni, &e->attr);
+@@ -2525,6 +2586,9 @@
+ 			of->parent = 0;
+ 			of->ino = e->ino;
+ 			of->state = state;
++			of->adaptive_mtime = FALSE;
++			of->adaptive_mtime_seen_write = FALSE;
++			of->adaptive_mtime_dirty = FALSE;
+ 			of->next = ctx->open_files;
+ 			of->previous = (struct open_file*)NULL;
+ 			if (ctx->open_files)
+@@ -2649,7 +2713,8 @@
+ 		ntfs_inode_update_mbsname(dir_ni, newname, ni->mft_no);
+ 		if (e) {
+ 			e->ino = ni->mft_no;
+-			e->generation = 1;
++			e->generation = ntfs_fuse_generation(
++				le16_to_cpu(ni->mrec->sequence_number));
+ 			e->attr_timeout = ATTR_TIMEOUT;
+ 			e->entry_timeout = ENTRY_TIMEOUT;
+ 			res = ntfs_fuse_getstat(&security, ni, &e->attr);
+@@ -3081,8 +3146,9 @@
+ 	of = (struct open_file*)(long)fi->fh;
+ 	/* Only for marked descriptors there is something to do */
+ 	if (!of
+-	    || !(of->state & (CLOSE_COMPRESSED | CLOSE_ENCRYPTED
+-				| CLOSE_DMTIME | CLOSE_REPARSE))) {
++	    || (!(of->state & (CLOSE_COMPRESSED | CLOSE_ENCRYPTED
++				| CLOSE_DMTIME | CLOSE_REPARSE))
++		&& !of->adaptive_mtime_dirty)) {
+ 		res = 0;
+ 		goto out;
+ 	}
+@@ -3123,6 +3189,8 @@
+ #endif /* DISABLE_PLUGINS */
+ 	if (of->state & CLOSE_DMTIME)
+ 		ntfs_inode_update_times(ni,NTFS_UPDATE_MCTIME);
++	if (of->adaptive_mtime_dirty)
++		ntfsaccess_lowlevel_adaptive_mtime_flush(of, ni);
+ exit:
+ 	if (na)
+ 		ntfs_attr_close(na);
+@@ -3176,13 +3244,30 @@
+ }
+ 
+ static void ntfs_fuse_fsync(fuse_req_t req,
+-			fuse_ino_t ino __attribute__((unused)),
++			fuse_ino_t ino,
+ 			int type __attribute__((unused)),
+-			struct fuse_file_info *fi __attribute__((unused)))
++			struct fuse_file_info *fi)
+ {
++	struct open_file *of;
++	ntfs_inode *ni;
++	int res = 0;
++
++	of = (struct open_file*)(long)fi->fh;
++	if (of && of->adaptive_mtime_dirty) {
++		ni = ntfs_inode_open(ctx->vol, INODE(ino));
++		if (!ni)
++			res = errno;
++		else {
++			ntfsaccess_lowlevel_adaptive_mtime_flush(of, ni);
++			if (ntfs_inode_close(ni))
++				res = errno;
++		}
++	}
+ 		/* sync the full device */
+-	if (ntfs_device_sync(ctx->vol->dev))
+-		fuse_reply_err(req, errno);
++	if (!res && ntfs_device_sync(ctx->vol->dev))
++		res = errno;
++	if (res)
++		fuse_reply_err(req, res);
+ 	else
+ 		fuse_reply_err(req, 0);
+ }
+@@ -4871,4 +4956,3 @@
+ 	free(opts.device);
+ 	return err;
+ }
+-

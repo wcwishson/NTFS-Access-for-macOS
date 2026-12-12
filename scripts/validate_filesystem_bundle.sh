@@ -19,8 +19,8 @@ if [[ ! -x "$BUNDLE_DIR/Contents/Resources/mount_ntfsaccess" ]]; then
   exit 1
 fi
 
-if ! grep -Fq '/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp' "$BUNDLE_DIR/Contents/Resources/mount_ntfsaccess"; then
-  echo "Filesystem mount wrapper must delegate through the installed NTFS Access.app helper identity" >&2
+if ! grep -Fq '/Library/NTFSAccess/PrivilegedRuntime/Contents/MacOS/NTFSMenuApp' "$BUNDLE_DIR/Contents/Resources/mount_ntfsaccess"; then
+  echo "Filesystem mount wrapper must delegate through the protected NTFS Access runtime" >&2
   exit 1
 fi
 

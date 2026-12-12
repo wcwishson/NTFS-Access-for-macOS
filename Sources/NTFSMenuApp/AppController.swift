@@ -29,6 +29,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private let statusMenu = NSMenu()
     private let xpcClient = XPCClient()
     private var pollTimer: Timer?
+    private var statusRequestInFlight = false
     private var lastHealth: ServiceHealth?
     private var lastKnownNotificationsEnabled = true
     private var shouldShowDashboardOnNextActivation = false
@@ -161,17 +162,23 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func pollState() {
+        guard !statusRequestInFlight else {
+            return
+        }
+        statusRequestInFlight = true
+
         xpcClient.getServiceState { [weak self] result in
-            switch result {
-            case .success(let dto):
-                let snapshot = ServiceStateSnapshot(dto: dto)
-                Task { @MainActor [weak self] in
-                    self?.applySnapshot(snapshot)
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    return
                 }
-            case .failure(let error):
-                let message = error.localizedDescription
-                Task { @MainActor [weak self] in
-                    self?.applyUnavailable(errorMessage: message)
+                self.statusRequestInFlight = false
+
+                switch result {
+                case .success(let dto):
+                    self.applySnapshot(ServiceStateSnapshot(dto: dto))
+                case .failure(let error):
+                    self.applyUnavailable(errorMessage: error.localizedDescription)
                 }
             }
         }
@@ -242,7 +249,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func loadTemplateImage(named name: String) -> NSImage {
-        if let url = Bundle.module.url(forResource: name, withExtension: "pdf"),
+        if let url = Bundle.main.url(forResource: name, withExtension: "pdf"),
            let image = NSImage(contentsOf: url) {
             image.isTemplate = true
             image.size = NSSize(width: 18, height: 18)

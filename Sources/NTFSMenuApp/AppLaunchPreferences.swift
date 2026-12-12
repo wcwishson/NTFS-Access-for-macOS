@@ -1,5 +1,7 @@
 import Darwin
 import Foundation
+import NTFSAccessCore
+import NTFSAccessShared
 
 @MainActor
 final class AppLaunchPreferences {
@@ -16,16 +18,15 @@ final class AppLaunchPreferences {
         self.fileManager = fileManager
     }
 
+    var configuration: AppLaunchConfiguration {
+        AppLaunchConfiguration(
+            startWithMacEnabled: isStartWithMacEnabled(),
+            startMinimized: storedStartMinimized
+        )
+    }
+
     var startMinimized: Bool {
-        get {
-            guard defaults.object(forKey: startMinimizedKey) != nil else {
-                return true
-            }
-            return defaults.bool(forKey: startMinimizedKey)
-        }
-        set {
-            defaults.set(newValue, forKey: startMinimizedKey)
-        }
+        configuration.startMinimized
     }
 
     func isStartWithMacEnabled() -> Bool {
@@ -41,6 +42,29 @@ final class AppLaunchPreferences {
     }
 
     func setStartWithMacEnabled(_ enabled: Bool) throws {
+        try apply(configuration.settingStartWithMacEnabled(enabled))
+    }
+
+    func setStartMinimized(_ enabled: Bool) throws {
+        try apply(configuration.settingStartMinimized(enabled))
+    }
+
+    private var storedStartMinimized: Bool {
+        guard defaults.object(forKey: startMinimizedKey) != nil else {
+            return true
+        }
+        return defaults.bool(forKey: startMinimizedKey)
+    }
+
+    private func apply(_ desired: AppLaunchConfiguration) throws {
+        let current = configuration
+        if current.startWithMacEnabled != desired.startWithMacEnabled {
+            try setLaunchAgentEnabled(desired.startWithMacEnabled)
+        }
+        defaults.set(desired.startMinimized, forKey: startMinimizedKey)
+    }
+
+    private func setLaunchAgentEnabled(_ enabled: Bool) throws {
         guard fileManager.fileExists(atPath: launchAgentPlistPath) else {
             throw LaunchPreferenceError.launchAgentMissing
         }
@@ -78,25 +102,15 @@ final class AppLaunchPreferences {
     }
 
     private func runLaunchctl(_ arguments: [String]) throws -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        process.arguments = arguments
-
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = errorPipe
-
-        try process.run()
-        process.waitUntilExit()
-
-        let output = String(data: outputPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let error = String(data: errorPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        guard process.terminationStatus == 0 else {
-            throw LaunchPreferenceError.launchctlFailed(arguments: arguments, stderr: error, stdout: output)
+        let result = try Shell.run("/bin/launchctl", arguments, timeout: 8)
+        guard result.status == 0 else {
+            throw LaunchPreferenceError.launchctlFailed(
+                arguments: arguments,
+                stderr: result.stderr,
+                stdout: result.stdout
+            )
         }
-
-        return output
+        return result.stdout
     }
 }
 

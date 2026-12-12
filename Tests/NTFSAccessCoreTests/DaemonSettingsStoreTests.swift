@@ -2,13 +2,13 @@
 import XCTest
 
 final class DaemonSettingsStoreTests: XCTestCase {
-    func testMissingSettingsDefaultToNotificationsOnAndPerformanceDurability() {
+    func testMissingSettingsDefaultToNotificationsOnAndBalancedDurability() {
         let store = DaemonSettingsStore(fileURL: temporarySettingsURL())
 
         let settings = store.load()
 
         XCTAssertTrue(settings.notificationsEnabled)
-        XCTAssertEqual(settings.durabilityMode, .performance)
+        XCTAssertEqual(settings.durabilityMode, .balanced)
     }
 
     func testDurabilityModeRoundTripsThroughSettingsStore() throws {
@@ -22,7 +22,31 @@ final class DaemonSettingsStoreTests: XCTestCase {
         XCTAssertEqual(settings.durabilityMode, .conservative)
     }
 
-    func testLegacySettingsWithoutDurabilityModeDefaultToPerformance() throws {
+    func testExplicitPersistedPerformanceChoiceRemainsPerformance() throws {
+        let url = temporarySettingsURL()
+        try DaemonSettingsStore(fileURL: url).save(
+            DaemonSettings(notificationsEnabled: true, durabilityMode: .performance)
+        )
+
+        let settings = DaemonSettingsStore(fileURL: url).load()
+
+        XCTAssertEqual(settings.durabilityMode, .performance)
+    }
+
+    func testAtomicUpdatePreservesTheOtherSetting() throws {
+        let store = DaemonSettingsStore(fileURL: temporarySettingsURL())
+        try store.save(DaemonSettings(notificationsEnabled: false, durabilityMode: .conservative))
+
+        let updated = try store.update { settings in
+            settings.durabilityMode = .performance
+        }
+
+        XCTAssertFalse(updated.notificationsEnabled)
+        XCTAssertEqual(updated.durabilityMode, .performance)
+        XCTAssertEqual(store.load(), updated)
+    }
+
+    func testLegacySettingsWithoutDurabilityModeDefaultToBalanced() throws {
         let url = temporarySettingsURL()
         let legacySettings = ["notificationsEnabled": false]
         let data = try PropertyListSerialization.data(fromPropertyList: legacySettings, format: .xml, options: 0)
@@ -32,7 +56,7 @@ final class DaemonSettingsStoreTests: XCTestCase {
         let settings = DaemonSettingsStore(fileURL: url).load()
 
         XCTAssertFalse(settings.notificationsEnabled)
-        XCTAssertEqual(settings.durabilityMode, .performance)
+        XCTAssertEqual(settings.durabilityMode, .balanced)
     }
 
     private func temporarySettingsURL() -> URL {

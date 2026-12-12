@@ -8,7 +8,7 @@ public struct MountConfiguration {
     public init(
         mountRoot: String = "/Volumes",
         additionalOptions: [String] = [],
-        durabilityMode: MountDurabilityMode = .performance
+        durabilityMode: MountDurabilityMode = MountDurabilityMode.defaultMode
     ) {
         self.mountRoot = mountRoot
         self.additionalOptions = additionalOptions
@@ -25,28 +25,48 @@ public struct MountConfiguration {
             return false
         }
 
-        let normalizedRoot = mountRoot.hasSuffix("/") ? String(mountRoot.dropLast()) : mountRoot
-        return path.hasPrefix("\(normalizedRoot)/NTFSAccess-")
+        let rootURL = URL(fileURLWithPath: mountRoot, isDirectory: true).standardizedFileURL
+        let mountURL = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+        return mountURL.deletingLastPathComponent().path == rootURL.path
+            && mountURL.lastPathComponent.hasPrefix("NTFSAccess-")
     }
 
     public func readWriteOptionSets(for volume: DiskVolume, user: ConsoleUser) -> [[String]] {
-        let finderCompatible = withAdditionalOptions(["allow_other", "defer_permissions"])
-        let named = withAdditionalOptions(finderCompatible + ["volname=\(sanitizeOptionValue(volume.volumeName))"])
-        let localNamed = withAdditionalOptions(named + ["local"])
-        let extended = withAdditionalOptions(localNamed + extendedWritableOptions())
+        readWriteOptionSets(user: user, volumeName: volume.volumeName)
+    }
 
-        return uniqueOptionSets([extended, localNamed, named, finderCompatible])
+    public func readWriteOptionSets(user: ConsoleUser, volumeName: String?) -> [[String]] {
+        let finderCompatible = ["allow_other", "defer_permissions"]
+        let named = finderCompatible + volumeOption(for: volumeName)
+        let localNamed = named + ["local"]
+        // Native streams and AppleDouble are not interchangeable for existing Mac metadata.
+        let appleDoubleExtended = localNamed + extendedWritableOptions(
+            xattrOptions: ["auto_xattr"]
+        )
+
+        return uniqueOptionSets(
+            [appleDoubleExtended, localNamed, named, finderCompatible]
+                // Valid device flushes can exceed 60 seconds; retain the deadline on fallback.
+                .map { $0 + ["daemon_timeout=180"] }
+                .map(withAdditionalOptions)
+        )
     }
 
     public func readOnlyOptionSets(for volume: DiskVolume, user: ConsoleUser) -> [[String]] {
-        let base = baseOwnershipOptions(for: user)
-        let finderCompatible = withAdditionalOptions(base + ["allow_other", "ro"])
-        let named = withAdditionalOptions(finderCompatible + ["volname=\(sanitizeOptionValue(volume.volumeName))"])
-        let localNamed = withAdditionalOptions(named + ["local"])
-        let extended = withAdditionalOptions(localNamed + ["noatime"])
-        let minimal = withAdditionalOptions(base + ["ro"])
+        readOnlyOptionSets(user: user, volumeName: volume.volumeName)
+    }
 
-        return uniqueOptionSets([localNamed, extended, named, finderCompatible, minimal])
+    public func readOnlyOptionSets(user: ConsoleUser, volumeName: String?) -> [[String]] {
+        let base = baseOwnershipOptions(for: user)
+        let finderCompatible = base + ["allow_other", "ro"]
+        let named = finderCompatible + volumeOption(for: volumeName)
+        let localNamed = named + ["local"]
+        let extended = localNamed + ["noatime"]
+        let minimal = base + ["ro"]
+
+        return uniqueOptionSets(
+            [localNamed, extended, named, finderCompatible, minimal].map(withAdditionalOptions)
+        )
     }
 
     public func readWriteOptions(for volume: DiskVolume, user: ConsoleUser) -> [String] {
@@ -69,21 +89,50 @@ public struct MountConfiguration {
         ]
     }
 
-    private func withAdditionalOptions(_ options: [String]) -> [String] {
-        options + additionalOptions
+    private func volumeOption(for volumeName: String?) -> [String] {
+        guard let sanitized = sanitizeOptionValue(volumeName) else {
+            return []
+        }
+        return ["volname=\(sanitized)"]
     }
 
-    private func extendedWritableOptions() -> [String] {
-        var options = [
-            "auto_xattr",
+    private func withAdditionalOptions(_ options: [String]) -> [String] {
+        var merged = options
+        var indexByKey: [String: Int] = [:]
+        for (index, option) in merged.enumerated() {
+            indexByKey[optionKey(option)] = index
+        }
+
+        for option in additionalOptions {
+            let key = optionKey(option)
+            guard !key.isEmpty else {
+                continue
+            }
+            if let index = indexByKey[key] {
+                merged[index] = option
+            } else {
+                indexByKey[key] = merged.count
+                merged.append(option)
+            }
+        }
+        return merged
+    }
+
+    private func extendedWritableOptions(xattrOptions: [String]) -> [String] {
+        var options = xattrOptions + [
             "auto_cache",
             "big_writes",
             "noatime"
         ]
-        if durabilityMode == .performance {
+        switch durabilityMode {
+        case .performance:
             options.append(contentsOf: ["nosyncwrites", "nosynconclose"])
+        case .balanced:
+            options.append("nosyncwrites")
+        case .conservative:
+            break
         }
-        options.append(contentsOf: ["iosize=1048576", "daemon_timeout=60"])
+        options.append("iosize=1048576")
         return options
     }
 
@@ -97,8 +146,21 @@ public struct MountConfiguration {
         return cleaned.isEmpty ? "NTFS-Volume" : cleaned
     }
 
-    private func sanitizeOptionValue(_ raw: String) -> String {
-        sanitizeVolumeName(raw).replacingOccurrences(of: " ", with: "_")
+    private func sanitizeOptionValue(_ raw: String?) -> String? {
+        guard let raw else {
+            return nil
+        }
+        return sanitizeVolumeName(raw).replacingOccurrences(of: " ", with: "_")
+    }
+
+    private func optionKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let separator = trimmed.firstIndex(of: "=") else {
+            return trimmed.lowercased()
+        }
+        return trimmed[..<separator]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
     }
 
     private func uniqueOptionSets(_ sets: [[String]]) -> [[String]] {

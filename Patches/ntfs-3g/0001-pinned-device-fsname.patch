@@ -1,0 +1,91 @@
+diff --git a/src/ntfs-3g_common.c b/src/ntfs-3g_common.c
+index 29021df..102a82c 100644
+--- a/src/ntfs-3g_common.c
++++ b/src/ntfs-3g_common.c
+@@ -236,10 +236,43 @@ static int missing_option_value(char *val, const char *s)
+ 	return 0;
+ }
+ 
++static int ntfsaccess_valid_pinned_fsname(const char *device,
++					  const char *fsname)
++{
++	const char *p;
++
++	if (!device || strncmp(device, "/dev/fd/", 8))
++		return 0;
++	p = device + 8;
++	if (!*p)
++		return 0;
++	while (*p >= '0' && *p <= '9')
++		p++;
++	if (*p)
++		return 0;
++
++	if (!fsname || strncmp(fsname, "/dev/disk", 9))
++		return 0;
++	p = fsname + 9;
++	if (!*p)
++		return 0;
++	while (*p >= '0' && *p <= '9')
++		p++;
++	if (*p == 's') {
++		p++;
++		if (!*p)
++			return 0;
++		while (*p >= '0' && *p <= '9')
++			p++;
++	}
++	return !*p;
++}
++
+ char *parse_mount_options(ntfs_fuse_context_t *ctx,
+ 			const struct ntfs_options *popts, BOOL low_fuse)
+ {
+ 	char *options, *s, *opt, *val, *ret = NULL;
++	char *pinned_fsname = NULL;
+ 	const char *orig_opts = popts->options;
+ 	BOOL no_def_opts = FALSE;
+ 	int default_permissions = 0;
+@@ -519,12 +552,19 @@ char *parse_mount_options(ntfs_fuse_context_t *ctx,
+ 					goto err_exit;
+ 				}
+ 				break;
+-			case OPT_FSNAME : /* Filesystem name. */
+-			/*
+-			 * We need this to be able to check whether filesystem
+-			 * mounted or not.
+-			 *      (falling through to default)
+-			 */
++			case OPT_FSNAME :
++				if (!pinned_fsname
++				    && ntfsaccess_valid_pinned_fsname(popts->device,
++									val)) {
++					pinned_fsname = strdup(val);
++					if (!pinned_fsname) {
++						ntfs_log_perror("%s: strdup failed",
++								EXEC_NAME);
++						goto err_exit;
++					}
++					break;
++				}
++				/* Preserve upstream rejection outside the pinned path. */
+ 			case OPT_HELP : /* Could lead to unclean condition */
+ 			case OPT_VERSION : /* Could lead to unclean condition */
+ 			default :
+@@ -564,7 +604,7 @@ char *parse_mount_options(ntfs_fuse_context_t *ctx,
+ 	
+ 	if (ntfs_strappend(&ret, "fsname="))
+ 		goto err_exit;
+-	if (ntfs_strappend(&ret, popts->device))
++	if (ntfs_strappend(&ret, pinned_fsname ? pinned_fsname : popts->device))
+ 		goto err_exit;
+ 	if (permissions && !acl)
+ 		ctx->secure_flags |= (1 << SECURITY_DEFAULT);
+@@ -579,6 +619,7 @@ char *parse_mount_options(ntfs_fuse_context_t *ctx,
+ 	}
+ exit:
+ 	free(options);
++	free(pinned_fsname);
+ 	return ret;
+ err_exit:
+ 	free(ret);

@@ -1,9 +1,54 @@
 @testable import NTFSAccessCore
 @testable import NTFSAccessShared
 @testable import NTFSMountDaemonCore
+import Security
 import XCTest
 
 final class DaemonRunnerTests: XCTestCase {
+    func testUnavailableDiskWatcherUsesShortScansUntilInstallationRecovers() {
+        let scanner = RunnerFakeDiskScanner(volume: Self.unmountedTestVolume())
+        let orchestrator = NTFSOrchestrator(
+            scanner: scanner,
+            probe: RunnerFakeProbe(result: ProbeResult(safeForWrite: true, reason: "safe")),
+            mounter: RunnerFakeMounter(scanner: scanner),
+            mountPointWriteProbe: Self.successfulWriteProbe,
+            dependencyCheck: Self.readyDependencies
+        )
+        var attempts = 0
+        let runner = DaemonRunner(orchestrator: orchestrator, stateStore: DaemonStateStore(),
+            diskWatcherInstaller: {
+                attempts += 1
+                return attempts >= 2
+            })
+        runner.installDiskWatcher()
+        XCTAssertEqual(runner.periodicScanIntervalSeconds, 3)
+        runner.retryDiskWatcherIfNeeded()
+        XCTAssertEqual(runner.periodicScanIntervalSeconds, 60)
+        runner.retryDiskWatcherIfNeeded()
+        XCTAssertEqual(attempts, 2)
+    }
+
+    func testUnavailableDiskWatcherPreservesAnExplicitShorterScanInterval() {
+        let scanner = RunnerFakeDiskScanner(volume: Self.unmountedTestVolume())
+        let orchestrator = NTFSOrchestrator(
+            scanner: scanner,
+            probe: RunnerFakeProbe(result: ProbeResult(safeForWrite: true, reason: "safe")),
+            mounter: RunnerFakeMounter(scanner: scanner),
+            mountPointWriteProbe: Self.successfulWriteProbe,
+            dependencyCheck: Self.readyDependencies
+        )
+        let runner = DaemonRunner(orchestrator: orchestrator, stateStore: DaemonStateStore(),
+            configuration: DaemonConfiguration(scanIntervalSeconds: 1), diskWatcherInstaller: { false })
+        runner.installDiskWatcher()
+        XCTAssertEqual(runner.periodicScanIntervalSeconds, 1)
+        runner.retryDiskWatcherIfNeeded()
+        XCTAssertEqual(runner.periodicScanIntervalSeconds, 1)
+    }
+
+    func testDefaultPeriodicScanIntervalIsBoundedForLowControlPlaneOverhead() {
+        XCTAssertEqual(DaemonConfiguration.defaultScanIntervalSeconds, 60)
+        XCTAssertEqual(DaemonConfiguration().scanIntervalSeconds, 60)
+    }
     func testScanNowQueuesScanWithoutBlockingStatusPath() {
         let initialVolume = DiskVolume(
             deviceIdentifier: "disk4s1",
@@ -201,6 +246,44 @@ final class DaemonRunnerTests: XCTestCase {
         XCTAssertTrue(stateStore.currentVolumeStates().isEmpty)
     }
 
+    func testBurstOfNonBlockingTargetedScansForOneVolumeCoalesces() {
+        let initialVolume = Self.unmountedTestVolume()
+        let scanner = RunnerFakeDiskScanner(volume: initialVolume)
+        let orchestrator = NTFSOrchestrator(
+            scanner: scanner,
+            probe: RunnerFakeProbe(result: ProbeResult(safeForWrite: true, reason: "safe")),
+            mounter: RunnerFakeMounter(scanner: scanner),
+            mountPointWriteProbe: Self.successfulWriteProbe,
+            dependencyCheck: Self.readyDependencies
+        )
+        let stateStore = DaemonStateStore()
+        let runner = DaemonRunner(orchestrator: orchestrator, stateStore: stateStore)
+
+        runner.scanNowBlocking(reason: "initial")
+        let baselineInfoCalls = scanner.infoCallCount(for: initialVolume.deviceIdentifier)
+        let firstInfoGate = DispatchSemaphore(value: 0)
+        scanner.infoGate = firstInfoGate
+
+        for index in 0..<20 {
+            runner.scanVolume(
+                stableIdentity: initialVolume.stableIdentity,
+                reason: "rescan-\(index)"
+            )
+        }
+
+        eventually(timeout: 1) {
+            scanner.infoCallCount(for: initialVolume.deviceIdentifier) > baselineInfoCalls
+        }
+        XCTAssertEqual(scanner.infoCallCount(for: initialVolume.deviceIdentifier), baselineInfoCalls + 1)
+        scanner.infoGate = nil
+        firstInfoGate.signal()
+        eventually(timeout: 3) {
+            stateStore.currentServiceState().operation == .idle
+        }
+        Thread.sleep(forTimeInterval: 0.2)
+        XCTAssertLessThan(scanner.infoCallCount(for: initialVolume.deviceIdentifier) - baselineInfoCalls, 20)
+    }
+
     func testServiceStateShowsScanProgressWhileScanIsRunning() {
         let initialVolume = Self.unmountedTestVolume()
         let scanner = RunnerFakeDiskScanner(volume: initialVolume)
@@ -227,6 +310,39 @@ final class DaemonRunnerTests: XCTestCase {
             stateStore.currentServiceState().operation == .idle
                 && stateStore.currentVolumeStates().first?.mode == .readWrite
         }
+    }
+
+    func testPeriodicScanDoesNotExposeProgressOrAdvanceStableDashboardGeneration() {
+        let scanner = RunnerFakeDiskScanner(volume: Self.unmountedTestVolume())
+        scanner.listDelay = 0.25
+        let orchestrator = NTFSOrchestrator(
+            scanner: scanner,
+            probe: RunnerFakeProbe(result: ProbeResult(safeForWrite: true, reason: "safe")),
+            mounter: RunnerFakeMounter(scanner: scanner),
+            mountPointWriteProbe: Self.successfulWriteProbe,
+            dependencyCheck: Self.readyDependencies
+        )
+        let stateStore = DaemonStateStore()
+        let runner = DaemonRunner(
+            orchestrator: orchestrator,
+            stateStore: stateStore,
+            configuration: DaemonConfiguration(scanIntervalSeconds: 1)
+        )
+
+        runner.startScanLoop()
+        eventually(timeout: 2) {
+            scanner.listCallFinishedAt(index: 0) != nil
+                && stateStore.currentServiceState().operation == .idle
+                && stateStore.currentVolumeStates().first?.mode == .readWrite
+        }
+        let stableGeneration = stateStore.currentDashboardState().generation
+
+        eventually(timeout: 3) {
+            scanner.listCallFinishedAt(index: 1) != nil
+        }
+
+        XCTAssertEqual(stateStore.currentServiceState().operation, .idle)
+        XCTAssertEqual(stateStore.currentDashboardState().generation, stableGeneration)
     }
 
     func testXPCScanNowReplyQueuesFreshScanWithoutWaitingForDiskutil() throws {
@@ -309,22 +425,89 @@ final class DaemonRunnerTests: XCTestCase {
         wait(for: [replyReceived], timeout: 1)
     }
 
-    func testXPCReadOnlyStateCallsBypassMutatingAuthorization() throws {
-        let fixture = try makeServiceFixture(authorizer: DenyAllAuthorizer())
-        let session = fixture.service.sessionForTesting(identity: XPCClientIdentity(uid: 2500, gid: 20, pid: 123))
-        let stateReply = expectation(description: "state reply")
-        let volumesReply = expectation(description: "volume reply")
+    func testXPCConnectionAuthorizerRestrictsDetailedStateToRootOrConsoleUser() throws {
+        let connectionAuthorizer = XPCConnectionAuthorizer(
+            consoleUserProvider: { ConsoleUser(uid: 501, gid: 20) }
+        )
+        let fixture = try makeServiceFixture(connectionAuthorizer: connectionAuthorizer)
 
-        session.getServiceState { state in
-            XCTAssertEqual(state.lastError, "service starting")
-            stateReply.fulfill()
-        }
-        session.getVolumeStates { states in
-            XCTAssertEqual(states.count, 0)
-            volumesReply.fulfill()
-        }
+        XCTAssertTrue(fixture.service.connectionAuthorizationForTesting(identity: XPCClientIdentity(
+            uid: 0,
+            gid: 0,
+            executablePath: "/usr/local/bin/ntfsaccessctl"
+        )).allowed)
+        XCTAssertTrue(fixture.service.connectionAuthorizationForTesting(identity: XPCClientIdentity(
+            uid: 501,
+            gid: 20,
+            executablePath: "/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp"
+        )).allowed)
+        XCTAssertTrue(fixture.service.connectionAuthorizationForTesting(identity: XPCClientIdentity(
+            uid: 501,
+            gid: 20,
+            executablePath: "/usr/local/bin/ntfsaccessctl"
+        )).allowed)
+        XCTAssertTrue(fixture.service.connectionAuthorizationForTesting(identity: XPCClientIdentity(
+            uid: 501,
+            gid: 20,
+            executablePath: NTFSAccessPaths.privilegedRuntimeCLIExecutablePath
+        )).allowed)
 
-        wait(for: [stateReply, volumesReply], timeout: 1)
+        let nonConsole = fixture.service.connectionAuthorizationForTesting(identity: XPCClientIdentity(
+            uid: 502,
+            gid: 20,
+            executablePath: "/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp"
+        ))
+        XCTAssertFalse(nonConsole.allowed)
+        XCTAssertTrue(nonConsole.reason.contains("root or the signed-in console user"), nonConsole.reason)
+
+        let copiedClient = fixture.service.connectionAuthorizationForTesting(identity: XPCClientIdentity(
+            uid: 501,
+            gid: 20,
+            executablePath: "/tmp/ntfsaccessctl"
+        ))
+        XCTAssertFalse(copiedClient.allowed)
+        XCTAssertTrue(copiedClient.reason.contains("installed NTFS Access path"), copiedClient.reason)
+    }
+
+    func testXPCClientKindRecognizesResolvedProtectedRuntimeExecutables() {
+        XCTAssertEqual(
+            XPCClientIdentity(
+                uid: 0,
+                gid: 0,
+                executablePath: NTFSAccessPaths.privilegedRuntimeExecutablePath
+            ).kind,
+            .menuApp
+        )
+        XCTAssertEqual(
+            XPCClientIdentity(
+                uid: 0,
+                gid: 0,
+                executablePath: NTFSAccessPaths.privilegedRuntimeCLIExecutablePath
+            ).kind,
+            .commandLine
+        )
+    }
+
+    func testDashboardStateCapturesOneGenerationOfServiceAndVolumes() throws {
+        let fixture = try makeServiceFixture()
+        let initial = fixture.stateStore.currentDashboardState()
+
+        fixture.service.scanNowBlocking { _ in }
+        let reconciled = fixture.stateStore.currentDashboardState()
+
+        XCTAssertEqual(initial.daemonInstanceIdentifier, reconciled.daemonInstanceIdentifier)
+        XCTAssertGreaterThan(reconciled.generation, initial.generation)
+        XCTAssertEqual(reconciled.serviceState.managedVolumeCount, reconciled.volumeStates.count)
+        XCTAssertEqual(reconciled.volumeStates.first?.mode, .readWrite)
+
+        let encoded = try NSKeyedArchiver.archivedData(withRootObject: reconciled, requiringSecureCoding: true)
+        let decoded = try XCTUnwrap(NSKeyedUnarchiver.unarchivedObject(
+            ofClasses: [DashboardStateDTO.self, ServiceStateDTO.self, NSArray.self, VolumeStateDTO.self],
+            from: encoded
+        ) as? DashboardStateDTO)
+        XCTAssertEqual(decoded.daemonInstanceIdentifier, reconciled.daemonInstanceIdentifier)
+        XCTAssertEqual(decoded.generation, reconciled.generation)
+        XCTAssertEqual(decoded.serviceState.managedVolumeCount, decoded.volumeStates.count)
     }
 
     func testXPCDeniedMutatingCallsDoNotScanRetryOrPersistSettings() throws {
@@ -344,9 +527,9 @@ final class DaemonRunnerTests: XCTestCase {
         }
         XCTAssertEqual(fixture.scanner.listCallCount, 0)
         XCTAssertEqual(fixture.settingsStore.load().notificationsEnabled, true)
-        XCTAssertEqual(fixture.settingsStore.load().durabilityMode, .performance)
+        XCTAssertEqual(fixture.settingsStore.load().durabilityMode, .balanced)
         XCTAssertEqual(fixture.stateStore.currentServiceState().notificationsEnabled, true)
-        XCTAssertEqual(fixture.stateStore.currentServiceState().durabilityMode, .performance)
+        XCTAssertEqual(fixture.stateStore.currentServiceState().durabilityMode, .balanced)
     }
 
     func testXPCDeniedRepairVolumeDoesNotScanOrMutate() throws {
@@ -487,7 +670,7 @@ final class DaemonRunnerTests: XCTestCase {
         }
 
         XCTAssertTrue(ejectResult.success, ejectResult.message)
-        XCTAssertTrue(ejectResult.message.contains("ejected"), ejectResult.message)
+        XCTAssertTrue(ejectResult.message.contains("unmounted"), ejectResult.message)
         eventually(timeout: 1) {
             fixture.stateStore.currentVolumeStates().first?.mode == .unmounted
         }
@@ -500,6 +683,22 @@ final class DaemonRunnerTests: XCTestCase {
 
         let retryResult = waitForOperation { session.retryMountsBlocking($0) }
         XCTAssertTrue(retryResult.success, retryResult.message)
+        XCTAssertEqual(fixture.stateStore.currentVolumeStates().first?.mode, .readWrite)
+    }
+
+    func testXPCEjectReportsUnmountFailure() throws {
+        let fixture = try makeServiceFixture()
+        fixture.service.scanNowBlocking { _ in }
+        let initialState = try XCTUnwrap(fixture.stateStore.currentVolumeStates().first)
+        fixture.mounter.unmountError = AppError(message: "device is busy")
+        let session = fixture.service.sessionForTesting(identity: XPCClientIdentity(uid: 501, gid: 20, pid: 123))
+
+        let result = waitForOperation {
+            session.ejectVolume(stableIdentity: initialState.stableIdentity, reply: $0)
+        }
+
+        XCTAssertFalse(result.success)
+        XCTAssertTrue(result.message.contains("device is busy"), result.message)
         XCTAssertEqual(fixture.stateStore.currentVolumeStates().first?.mode, .readWrite)
     }
 
@@ -531,7 +730,7 @@ final class DaemonRunnerTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.18)
         let repairedState = try XCTUnwrap(fixture.stateStore.currentVolumeStates().first)
         XCTAssertEqual(repairedState.mode, .readWrite)
-        XCTAssertFalse(repairedState.reason.localizedCaseInsensitiveContains("user ejected"))
+        XCTAssertFalse(repairedState.reason.localizedCaseInsensitiveContains("user unmounted"))
     }
 
     func testXPCAllowedMutatingCallsPreserveExistingBehavior() throws {
@@ -554,10 +753,13 @@ final class DaemonRunnerTests: XCTestCase {
         XCTAssertFalse(fixture.settingsStore.load().notificationsEnabled)
         XCTAssertFalse(fixture.stateStore.currentServiceState().notificationsEnabled)
 
-        let durabilityResult = waitForOperation { session.setDurabilityMode(MountDurabilityMode.conservative.rawValue, reply: $0) }
+        let unmountsBeforeSettingChange = fixture.mounter.unmountCallCount
+        let durabilityResult = waitForOperation { session.setDurabilityMode(MountDurabilityMode.performance.rawValue, reply: $0) }
         XCTAssertTrue(durabilityResult.success, durabilityResult.message)
-        XCTAssertEqual(fixture.settingsStore.load().durabilityMode, .conservative)
-        XCTAssertEqual(fixture.stateStore.currentServiceState().durabilityMode, .conservative)
+        XCTAssertTrue(durabilityResult.message.contains("active mounts keep their current options"))
+        XCTAssertEqual(fixture.settingsStore.load().durabilityMode, .performance)
+        XCTAssertEqual(fixture.stateStore.currentServiceState().durabilityMode, .performance)
+        XCTAssertEqual(fixture.mounter.unmountCallCount, unmountsBeforeSettingChange)
     }
 
     func testXPCRateLimitsScanAndRetryBurstsPerUser() throws {
@@ -583,19 +785,73 @@ final class DaemonRunnerTests: XCTestCase {
         XCTAssertTrue(secondRetry.message.contains("Rate limited"), secondRetry.message)
     }
 
-    func testMutatingXPCAuthorizerAllowsRootConsoleOrAdminAndDeniesOtherUsers() {
+    func testMutatingXPCAuthorizerAllowsConsoleGUIAndRootCLIButRejectsNonRootCLI() {
         let authorizer = MutatingXPCAuthorizer(
-            consoleUserProvider: { ConsoleUser(uid: 501, gid: 20) },
-            isAdminProvider: { $0.uid == 777 }
+            consoleUserProvider: { ConsoleUser(uid: 501, gid: 20) }
         )
 
-        XCTAssertTrue(authorizer.authorization(for: .scanNow, client: XPCClientIdentity(uid: 0, gid: 0)).allowed)
-        XCTAssertTrue(authorizer.authorization(for: .retryMounts, client: XPCClientIdentity(uid: 501, gid: 20)).allowed)
-        XCTAssertTrue(authorizer.authorization(for: .setDurabilityMode, client: XPCClientIdentity(uid: 777, gid: 20)).allowed)
+        XCTAssertTrue(authorizer.authorization(
+            for: .retryMounts,
+            client: XPCClientIdentity(
+                uid: 501,
+                gid: 20,
+                executablePath: "/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp"
+            )
+        ).allowed)
+        XCTAssertTrue(authorizer.authorization(
+            for: .setDurabilityMode,
+            client: XPCClientIdentity(uid: 0, gid: 0, executablePath: "/usr/local/bin/ntfsaccessctl")
+        ).allowed)
 
-        let denied = authorizer.authorization(for: .scanNowBlocking, client: XPCClientIdentity(uid: 2500, gid: 20))
-        XCTAssertFalse(denied.allowed)
-        XCTAssertTrue(denied.reason.contains("signed-in console user"), denied.reason)
+        let nonRootCLI = authorizer.authorization(
+            for: .ejectVolume,
+            client: XPCClientIdentity(uid: 501, gid: 20, executablePath: "/usr/local/bin/ntfsaccessctl")
+        )
+        XCTAssertFalse(nonRootCLI.allowed)
+        XCTAssertTrue(nonRootCLI.reason.contains("command-line mutations require root"), nonRootCLI.reason)
+
+        let nonConsoleGUI = authorizer.authorization(
+            for: .scanNowBlocking,
+            client: XPCClientIdentity(
+                uid: 777,
+                gid: 20,
+                executablePath: "/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp"
+            )
+        )
+        XCTAssertFalse(nonConsoleGUI.allowed)
+        XCTAssertTrue(nonConsoleGUI.reason.contains("signed-in console user's"), nonConsoleGUI.reason)
+    }
+
+    func testXPCClientCodeSigningRequirementUsesExactSortedUniqueCDHashes() throws {
+        let first = Data(repeating: 0x11, count: 20)
+        let second = Data(repeating: 0xaa, count: 20)
+
+        let requirement = try XPCClientCodeSigningRequirement.requirement(cdHashes: [second, first, second])
+        XCTAssertEqual(
+            requirement,
+            "cdhash H\"1111111111111111111111111111111111111111\" or cdhash H\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""
+        )
+        var parsedRequirement: SecRequirement?
+        XCTAssertEqual(
+            SecRequirementCreateWithString(requirement as CFString, SecCSFlags(), &parsedRequirement),
+            errSecSuccess
+        )
+        XCTAssertNotNil(parsedRequirement)
+        XCTAssertThrowsError(try XPCClientCodeSigningRequirement.requirement(cdHashes: []))
+        XCTAssertThrowsError(try XPCClientCodeSigningRequirement.requirement(cdHashes: [Data(repeating: 0, count: 19)]))
+    }
+
+    func testXPCClientTrustDetectsExtendedACLs() throws {
+        let directory = try makeTemporaryDirectory()
+        XCTAssertFalse(try XPCClientCodeSigningRequirement.hasExtendedACL(at: directory.path))
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/chmod")
+        process.arguments = ["+a", "everyone allow write", directory.path]
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        XCTAssertTrue(try XPCClientCodeSigningRequirement.hasExtendedACL(at: directory.path))
     }
 
     func testXPCRetryMountsClearsRawAccessBackoffAndQueuesFreshScanWithoutWaiting() throws {
@@ -790,6 +1046,280 @@ final class DaemonRunnerTests: XCTestCase {
         XCTAssertEqual(stateStore.currentVolumeStates().first?.mode, .readWrite)
     }
 
+    func testInitialDiskEnumerationBurstIsIncludedInSingleStartupScan() throws {
+        let scanner = RunnerFakeDiskScanner(volume: Self.unmountedTestVolume())
+        scanner.listDelay = 0.2
+        let orchestrator = NTFSOrchestrator(
+            scanner: scanner,
+            probe: RunnerFakeProbe(result: ProbeResult(safeForWrite: true, reason: "safe")),
+            mounter: RunnerFakeMounter(scanner: scanner),
+            mountPointWriteProbe: Self.successfulWriteProbe,
+            dependencyCheck: Self.readyDependencies
+        )
+        let runner = DaemonRunner(orchestrator: orchestrator, stateStore: DaemonStateStore())
+
+        runner.startScanLoop()
+        for _ in 0..<50 {
+            runner.handleDiskAppeared()
+        }
+
+        eventually(timeout: 2) {
+            scanner.listCallFinishedAt(index: 0) != nil
+        }
+        Thread.sleep(forTimeInterval: DaemonRunner.coalescedScanDebounceDelay * 3)
+
+        XCTAssertEqual(
+            scanner.listCallCount,
+            1,
+            "Disk Arbitration's initial enumeration must be represented by the startup inventory"
+        )
+    }
+
+    func testDiskEventAfterStartupInventoryStillQueuesFollowUpScan() {
+        let scanner = RunnerFakeDiskScanner(volume: Self.unmountedTestVolume())
+        scanner.listDelay = 0.2
+        let orchestrator = NTFSOrchestrator(
+            scanner: scanner,
+            probe: RunnerFakeProbe(result: ProbeResult(safeForWrite: true, reason: "safe")),
+            mounter: RunnerFakeMounter(scanner: scanner),
+            mountPointWriteProbe: Self.successfulWriteProbe,
+            dependencyCheck: Self.readyDependencies
+        )
+        let runner = DaemonRunner(orchestrator: orchestrator, stateStore: DaemonStateStore())
+
+        runner.startScanLoop()
+        eventually(timeout: 2) {
+            scanner.listCallStartedAt(index: 0) != nil
+        }
+        runner.handleDiskAppeared()
+
+        eventually(timeout: 2) {
+            scanner.listCallFinishedAt(index: 1) != nil
+        }
+        XCTAssertEqual(scanner.listCallCount, 2)
+    }
+
+    func testCoalescedDiskEventFollowUpWaitsForShortDebounce() throws {
+        let scanner = RunnerFakeDiskScanner(volume: Self.unmountedTestVolume())
+        scanner.listDelay = 0.2
+        let orchestrator = NTFSOrchestrator(
+            scanner: scanner,
+            probe: RunnerFakeProbe(result: ProbeResult(safeForWrite: true, reason: "safe")),
+            mounter: RunnerFakeMounter(scanner: scanner),
+            mountPointWriteProbe: Self.successfulWriteProbe,
+            dependencyCheck: Self.readyDependencies
+        )
+        let runner = DaemonRunner(orchestrator: orchestrator, stateStore: DaemonStateStore())
+
+        runner.triggerScan(reason: "initial")
+        eventually(timeout: 1) {
+            scanner.listCallStartedAt(index: 0) != nil
+        }
+        for _ in 0..<20 {
+            runner.handleDiskDescriptionChanged()
+        }
+
+        eventually(timeout: 1) {
+            scanner.listCallFinishedAt(index: 0) != nil
+        }
+        let firstFinishedAt = try XCTUnwrap(scanner.listCallFinishedAt(index: 0))
+        Thread.sleep(forTimeInterval: DaemonRunner.coalescedScanDebounceDelay / 2)
+        XCTAssertNil(scanner.listCallStartedAt(index: 1))
+
+        eventually(timeout: 1) {
+            scanner.listCallStartedAt(index: 1) != nil
+        }
+        let secondStartedAt = try XCTUnwrap(scanner.listCallStartedAt(index: 1))
+        XCTAssertGreaterThanOrEqual(
+            secondStartedAt.timeIntervalSince(firstFinishedAt),
+            DaemonRunner.coalescedScanDebounceDelay / 2
+        )
+    }
+
+    func testBlockingScanWaitsForAlreadyQueuedCoalescedFollowUp() {
+        let scanner = RunnerFakeDiskScanner(volume: Self.unmountedTestVolume())
+        scanner.listDelay = 0.2
+        let orchestrator = NTFSOrchestrator(
+            scanner: scanner,
+            probe: RunnerFakeProbe(result: ProbeResult(safeForWrite: true, reason: "safe")),
+            mounter: RunnerFakeMounter(scanner: scanner),
+            mountPointWriteProbe: Self.successfulWriteProbe,
+            dependencyCheck: Self.readyDependencies
+        )
+        let runner = DaemonRunner(orchestrator: orchestrator, stateStore: DaemonStateStore())
+
+        runner.triggerScan(reason: "initial")
+        eventually(timeout: 1) {
+            scanner.listCallStartedAt(index: 0) != nil
+        }
+        runner.handleDiskDescriptionChanged()
+
+        runner.scanNowBlocking(reason: "blocking flush")
+
+        XCTAssertNotNil(
+            scanner.listCallStartedAt(index: 1),
+            "blocking scans must include a coalesced follow-up that was queued before they waited"
+        )
+    }
+
+    func testPeriodicScanWaitsForIdleIntervalAfterSlowScanCompletes() throws {
+        let scanner = RunnerFakeDiskScanner(volume: Self.unmountedTestVolume())
+        scanner.listDelay = 1.2
+        let orchestrator = NTFSOrchestrator(
+            scanner: scanner,
+            probe: RunnerFakeProbe(result: ProbeResult(safeForWrite: true, reason: "safe")),
+            mounter: RunnerFakeMounter(scanner: scanner),
+            mountPointWriteProbe: Self.successfulWriteProbe,
+            dependencyCheck: Self.readyDependencies
+        )
+        let runner = DaemonRunner(
+            orchestrator: orchestrator,
+            stateStore: DaemonStateStore(),
+            configuration: DaemonConfiguration(scanIntervalSeconds: 1)
+        )
+
+        runner.startScanLoop()
+        eventually(timeout: 2) {
+            scanner.listCallFinishedAt(index: 0) != nil
+        }
+        eventually(timeout: 2) {
+            scanner.listCallStartedAt(index: 1) != nil
+        }
+
+        let firstFinishedAt = try XCTUnwrap(scanner.listCallFinishedAt(index: 0))
+        let secondStartedAt = try XCTUnwrap(scanner.listCallStartedAt(index: 1))
+        XCTAssertGreaterThanOrEqual(
+            secondStartedAt.timeIntervalSince(firstFinishedAt),
+            0.9,
+            "A slow scan must be followed by a complete idle interval before the next periodic scan"
+        )
+    }
+
+    func testPeriodicScanWaitsForIdleIntervalAfterSlowEjectCompletes() throws {
+        let scanner = RunnerFakeDiskScanner(volume: Self.unmountedTestVolume())
+        let mounter = RunnerFakeMounter(scanner: scanner)
+        mounter.unmountDelay = 1.3
+        let orchestrator = NTFSOrchestrator(
+            scanner: scanner,
+            probe: RunnerFakeProbe(result: ProbeResult(safeForWrite: true, reason: "safe")),
+            mounter: mounter,
+            mountPointWriteProbe: Self.successfulWriteProbe,
+            dependencyCheck: Self.readyDependencies
+        )
+        let stateStore = DaemonStateStore()
+        let runner = DaemonRunner(
+            orchestrator: orchestrator,
+            stateStore: stateStore,
+            configuration: DaemonConfiguration(scanIntervalSeconds: 1)
+        )
+
+        runner.startScanLoop()
+        eventually(timeout: 1) {
+            stateStore.currentVolumeStates().first?.mode == .readWrite
+        }
+        let stableIdentity = try XCTUnwrap(stateStore.currentVolumeStates().first?.stableIdentity)
+
+        let result = runner.ejectVolumeBlocking(stableIdentity: stableIdentity)
+        let ejectFinishedAt = Date()
+        XCTAssertEqual(result.volumes.first?.mode, .unmounted)
+        eventually(timeout: 2) {
+            scanner.listCallStartedAt(index: 1) != nil
+        }
+
+        let nextScanStartedAt = try XCTUnwrap(scanner.listCallStartedAt(index: 1))
+        XCTAssertGreaterThanOrEqual(
+            nextScanStartedAt.timeIntervalSince(ejectFinishedAt),
+            0.9,
+            "A periodic deadline that expires during eject must not scan immediately afterward"
+        )
+    }
+
+    func testDiskEventInvalidatesSuccessfulWriteProbeCache() {
+        let mountedVolume = DiskVolume(
+            deviceIdentifier: "disk4s1",
+            deviceNode: "/dev/disk4s1",
+            volumeName: "Passport",
+            mediaName: "Passport",
+            filesystemType: "ntfsaccess",
+            filesystemName: "NTFS Access",
+            mountPoint: "/Volumes/Passport",
+            isMounted: true,
+            isWritable: true,
+            isInternal: false
+        )
+        let scanner = RunnerFakeDiskScanner(volume: mountedVolume)
+        var writeProbeCount = 0
+        let orchestrator = NTFSOrchestrator(
+            scanner: scanner,
+            probe: RunnerFakeProbe(result: ProbeResult(safeForWrite: true, reason: "safe")),
+            mounter: RunnerFakeMounter(scanner: scanner),
+            mountPointWriteProbe: { _, _ in
+                writeProbeCount += 1
+                return .success(())
+            },
+            dependencyCheck: Self.readyDependencies,
+            mountPathExists: { _ in true },
+            managedMountPointIsActive: { _ in true },
+            writeProbeRevalidationInterval: 3_600
+        )
+        let stateStore = DaemonStateStore()
+        let runner = DaemonRunner(orchestrator: orchestrator, stateStore: stateStore)
+
+        runner.scanNowBlocking(reason: "baseline")
+        runner.scanNowBlocking(reason: "cached refresh")
+        XCTAssertEqual(writeProbeCount, 1)
+
+        runner.handleDiskDescriptionChanged()
+        runner.scanNowBlocking(reason: "flush disk event")
+
+        XCTAssertEqual(writeProbeCount, 2)
+        XCTAssertEqual(stateStore.currentVolumeStates().first?.mode, .readWrite)
+    }
+
+    func testCoalescedDiskEventInvalidatesSuccessfulWriteProbeCache() {
+        let mountedVolume = DiskVolume(
+            deviceIdentifier: "disk4s1",
+            deviceNode: "/dev/disk4s1",
+            volumeName: "Passport",
+            mediaName: "Passport",
+            filesystemType: "ntfsaccess",
+            filesystemName: "NTFS Access",
+            mountPoint: "/Volumes/Passport",
+            isMounted: true,
+            isWritable: true,
+            isInternal: false
+        )
+        let scanner = RunnerFakeDiskScanner(volume: mountedVolume)
+        scanner.listDelay = 0.2
+        var writeProbeCount = 0
+        let orchestrator = NTFSOrchestrator(
+            scanner: scanner,
+            probe: RunnerFakeProbe(result: ProbeResult(safeForWrite: true, reason: "safe")),
+            mounter: RunnerFakeMounter(scanner: scanner),
+            mountPointWriteProbe: { _, _ in
+                writeProbeCount += 1
+                return .success(())
+            },
+            dependencyCheck: Self.readyDependencies,
+            mountPathExists: { _ in true },
+            managedMountPointIsActive: { _ in true },
+            writeProbeRevalidationInterval: 3_600
+        )
+        let runner = DaemonRunner(orchestrator: orchestrator, stateStore: DaemonStateStore())
+
+        runner.triggerScan(reason: "startup")
+        eventually(timeout: 1) {
+            scanner.listCallStartedAt(index: 0) != nil
+        }
+        runner.handleDiskDescriptionChanged()
+
+        eventually(timeout: 2) {
+            scanner.listCallFinishedAt(index: 1) != nil && writeProbeCount == 2
+        }
+
+        XCTAssertEqual(writeProbeCount, 2)
+    }
+
     private static func readyDependencies() -> DependencyReport {
         DependencyReport(
             operatingSystem: "test",
@@ -874,6 +1404,7 @@ final class DaemonRunnerTests: XCTestCase {
 
     private func makeServiceFixture(
         authorizer: XPCMutatingAuthorizing = AllowAllAuthorizer(),
+        connectionAuthorizer: XPCConnectionAuthorizing = XPCConnectionAuthorizer(),
         rateLimiter: XPCMutationRateLimiting = XPCMutationRateLimiter(minimumInterval: 0)
     ) throws -> ServiceFixture {
         let scanner = RunnerFakeDiskScanner(volume: Self.unmountedTestVolume())
@@ -896,6 +1427,7 @@ final class DaemonRunnerTests: XCTestCase {
             settingsStore: settingsStore,
             orchestrator: orchestrator,
             authorizer: authorizer,
+            connectionAuthorizer: connectionAuthorizer,
             rateLimiter: rateLimiter
         )
 
@@ -956,56 +1488,153 @@ private struct DenyAllAuthorizer: XPCMutatingAuthorizing {
 }
 
 private final class RunnerFakeDiskScanner: DiskScanning {
-    var volume: DiskVolume
+    var volume: DiskVolume {
+        get { volumes[0] }
+        set {
+            let newValue = Self.withDefaultMutationIdentity(newValue)
+            if let index = volumes.firstIndex(where: { $0.deviceIdentifier == newValue.deviceIdentifier }) {
+                volumes[index] = newValue
+            } else {
+                volumes = [newValue]
+            }
+            recordMountedSource(for: newValue)
+        }
+    }
     var listDelay: TimeInterval = 0
     var infoDelay: TimeInterval = 0
-    private(set) var listCallCount = 0
+    var infoGate: DispatchSemaphore?
+    private let listCallLock = NSLock()
+    private var listCallStartedTimes: [Date] = []
+    private var listCallFinishedTimes: [Date] = []
+    var listCallCount: Int {
+        listCallLock.lock()
+        defer { listCallLock.unlock() }
+        return listCallStartedTimes.count
+    }
     private var infoCallCounts: [String: Int] = [:]
+    private var observedMountedSources: [String: String] = [:]
+    private var volumes: [DiskVolume]
 
     init(volume: DiskVolume) {
-        self.volume = volume
+        let volume = Self.withDefaultMutationIdentity(volume)
+        self.volumes = [volume]
+        recordMountedSource(for: volume)
     }
 
     init(volumes: [DiskVolume]) {
-        self.volume = volumes[0]
-        self.volumes = volumes
+        self.volumes = volumes.map(Self.withDefaultMutationIdentity)
+        self.volumes.forEach(recordMountedSource)
     }
 
-    private var volumes: [DiskVolume] = []
-
     func listNTFSVolumes(externalOnly: Bool) throws -> [DiskVolume] {
-        listCallCount += 1
+        listCallLock.lock()
+        listCallStartedTimes.append(Date())
+        listCallLock.unlock()
         if listDelay > 0 {
             Thread.sleep(forTimeInterval: listDelay)
         }
-        if volumes.isEmpty {
-            return [volume]
-        }
+        listCallLock.lock()
+        listCallFinishedTimes.append(Date())
+        listCallLock.unlock()
         return volumes
+    }
+
+    func listCallStartedAt(index: Int) -> Date? {
+        listCallLock.lock()
+        defer { listCallLock.unlock() }
+        guard listCallStartedTimes.indices.contains(index) else { return nil }
+        return listCallStartedTimes[index]
+    }
+
+    func listCallFinishedAt(index: Int) -> Date? {
+        listCallLock.lock()
+        defer { listCallLock.unlock() }
+        guard listCallFinishedTimes.indices.contains(index) else { return nil }
+        return listCallFinishedTimes[index]
     }
 
     func info(for deviceIdentifier: String) throws -> DiskVolume {
         infoCallCounts[deviceIdentifier, default: 0] += 1
+        infoGate?.wait()
         if infoDelay > 0 {
             Thread.sleep(forTimeInterval: infoDelay)
         }
         if let matched = volumes.first(where: { $0.deviceIdentifier == deviceIdentifier }) {
             return matched
         }
-        return volume
+        return volumes[0]
+    }
+
+    func mountedSource(at mountPoint: String) -> String? {
+        observedMountedSources[mountPoint]
+    }
+
+    func mountedFingerprint(at mountPoint: String) -> MountedFilesystemFingerprint? {
+        guard let source = observedMountedSources[mountPoint],
+              let volume = volumes.first(where: { $0.mountPoint == mountPoint && $0.isMounted }) else {
+            return nil
+        }
+        let seed = volume.deviceIdentifier.utf8.reduce(Int32(17)) { partial, byte in
+            partial &* 31 &+ Int32(byte)
+        }
+        return MountedFilesystemFingerprint(
+            source: source,
+            target: mountPoint,
+            filesystemType: volume.filesystemType ?? "macfuse",
+            fsid0: seed == 0 ? 1 : seed,
+            fsid1: 37
+        )
     }
 
     func replaceVolume(_ newVolume: DiskVolume) {
-        volume = newVolume
+        let newVolume = Self.withDefaultMutationIdentity(newVolume)
         if let index = volumes.firstIndex(where: { $0.deviceIdentifier == newVolume.deviceIdentifier }) {
             volumes[index] = newVolume
-        } else if !volumes.isEmpty {
+        } else {
             volumes.append(newVolume)
         }
+        recordMountedSource(for: newVolume)
     }
 
     func infoCallCount(for deviceIdentifier: String) -> Int {
         infoCallCounts[deviceIdentifier, default: 0]
+    }
+
+    private func recordMountedSource(for volume: DiskVolume) {
+        observedMountedSources = observedMountedSources.filter { $0.value != volume.deviceNode }
+        if volume.isMounted, let mountPoint = volume.mountPoint, !mountPoint.isEmpty {
+            observedMountedSources[mountPoint] = volume.deviceNode
+        }
+    }
+
+    private static func withDefaultMutationIdentity(_ volume: DiskVolume) -> DiskVolume {
+        guard volume.volumeUUID == nil,
+              volume.diskUUID == nil,
+              volume.mediaUUID == nil,
+              volume.physicalDriveIdentity == nil else {
+            return volume
+        }
+        return DiskVolume(
+            deviceIdentifier: volume.deviceIdentifier,
+            deviceNode: volume.deviceNode,
+            stableIdentity: volume.stableIdentity,
+            volumeUUID: volume.volumeUUID,
+            diskUUID: volume.diskUUID,
+            mediaUUID: volume.mediaUUID,
+            physicalDriveIdentity: "runner-test-physical-\(volume.parentWholeDisk ?? volume.deviceIdentifier)",
+            parentWholeDisk: volume.parentWholeDisk,
+            parentWholeDiskName: volume.parentWholeDiskName,
+            partitionMapPartitionOffset: volume.partitionMapPartitionOffset,
+            size: volume.size,
+            volumeName: volume.volumeName,
+            mediaName: volume.mediaName,
+            filesystemType: volume.filesystemType,
+            filesystemName: volume.filesystemName,
+            mountPoint: volume.mountPoint,
+            isMounted: volume.isMounted,
+            isWritable: volume.isWritable,
+            isInternal: volume.isInternal
+        )
     }
 }
 
@@ -1022,8 +1651,12 @@ private final class RunnerFakeProbe: WriteSafetyProbing {
 }
 
 private final class RunnerFakeMounter: VolumeMounting {
+    func waitForWorkerExit(volume: DiskVolume) throws {}
+
     private let scanner: RunnerFakeDiskScanner
     var rawDeviceReadable = true
+    var unmountError: Error?
+    var unmountDelay: TimeInterval = 0
     private(set) var unmountCallCount = 0
 
     init(scanner: RunnerFakeDiskScanner) {
@@ -1039,7 +1672,9 @@ private final class RunnerFakeMounter: VolumeMounting {
             volumeUUID: volume.volumeUUID,
             diskUUID: volume.diskUUID,
             mediaUUID: volume.mediaUUID,
+            physicalDriveIdentity: volume.physicalDriveIdentity,
             parentWholeDisk: volume.parentWholeDisk,
+            parentWholeDiskName: volume.parentWholeDiskName,
             partitionMapPartitionOffset: volume.partitionMapPartitionOffset,
             size: volume.size,
             volumeName: volume.volumeName,
@@ -1063,8 +1698,14 @@ private final class RunnerFakeMounter: VolumeMounting {
         rawDeviceReadable
     }
 
-    func unmount(deviceIdentifier: String, mountPoint: String?, force: Bool) throws {
+    func unmount(volume: DiskVolume, force: Bool) throws {
         unmountCallCount += 1
+        if unmountDelay > 0 {
+            Thread.sleep(forTimeInterval: unmountDelay)
+        }
+        if let unmountError {
+            throw unmountError
+        }
         scanner.volume = scanner.volume.copy(mountPoint: nil, isMounted: false, isWritable: false)
     }
 
@@ -1094,7 +1735,9 @@ private extension DiskVolume {
             volumeUUID: volumeUUID,
             diskUUID: diskUUID,
             mediaUUID: mediaUUID,
+            physicalDriveIdentity: physicalDriveIdentity,
             parentWholeDisk: parentWholeDisk,
+            parentWholeDiskName: parentWholeDiskName,
             partitionMapPartitionOffset: partitionMapPartitionOffset,
             size: size,
             volumeName: volumeName,

@@ -1,10 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
-APP_HELPER="/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp"
+APP_HELPER="/Library/NTFSAccess/PrivilegedRuntime/Contents/MacOS/NTFSMenuApp"
 
 if [[ ! -x "$APP_HELPER" ]]; then
-  echo "NTFS Access mount wrapper: installed app helper is missing: $APP_HELPER" >&2
+  echo "NTFS Access mount wrapper: protected runtime is missing: $APP_HELPER" >&2
   exit 72
 fi
 

@@ -1,0 +1,33 @@
+--- a/src/lowntfs-3g.c
++++ b/src/lowntfs-3g.c
+@@ -3272,6 +3272,21 @@
+ 		fuse_reply_err(req, 0);
+ }
+ 
++static void ntfs_fuse_fsyncdir(fuse_req_t req,
++			fuse_ino_t ino __attribute__((unused)),
++			int type __attribute__((unused)),
++			struct fuse_file_info *fi __attribute__((unused)))
++{
++	int res;
++
++	/* Directory handles contain enumeration state, not file mtime state. */
++	res = ntfs_device_sync(ctx->vol->dev);
++	if (res)
++		fuse_reply_err(req, errno);
++	else
++		fuse_reply_err(req, 0);
++}
++
+ #if defined(FUSE_INTERNAL) || (FUSE_VERSION >= 28)
+ static void ntfs_fuse_ioctl(fuse_req_t req __attribute__((unused)),
+ 				fuse_ino_t ino __attribute__((unused)),
+@@ -4360,7 +4375,7 @@
+ 	.mkdir		= ntfs_fuse_mkdir,
+ 	.rmdir		= ntfs_fuse_rmdir,
+ 	.fsync		= ntfs_fuse_fsync,
+-	.fsyncdir	= ntfs_fuse_fsync,
++	.fsyncdir	= ntfs_fuse_fsyncdir,
+ 	.bmap		= ntfs_fuse_bmap,
+ 	.destroy	= ntfs_fuse_destroy2,
+ #if defined(FUSE_INTERNAL) || (FUSE_VERSION >= 28)

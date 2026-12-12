@@ -1,0 +1,131 @@
+--- a/src/lowntfs-3g.c
++++ b/src/lowntfs-3g.c
+@@ -222,6 +222,7 @@
+ 	fuse_ino_t ino;
+ 	fuse_ino_t parent;
+ 	int state;
++	int write_error;
+ 	BOOL adaptive_mtime;
+ 	BOOL adaptive_mtime_seen_write;
+ 	BOOL adaptive_mtime_dirty;
+@@ -1747,6 +1748,7 @@
+ 			of->parent = 0;
+ 				of->ino = ino;
+ 				of->state = state;
++				of->write_error = 0;
+ 				of->adaptive_mtime = adaptive_mtime;
+ 				of->adaptive_mtime_seen_write = FALSE;
+ 				of->adaptive_mtime_dirty = FALSE;
+@@ -1759,7 +1761,8 @@
+ 				ctx->open_files->previous = of;
+ 			ctx->open_files = of;
+ 			fi->fh = (long)of;
+-		}
++		} else
++			res = -ENOMEM;
+ 	}
+ 	if (res)
+ 		fuse_reply_err(req, -res);
+@@ -1869,6 +1872,32 @@
+ 	free(buf);
+ }
+ 
++static void ntfsaccess_save_write_error(fuse_ino_t ino, int error)
++{
++	struct open_file *file;
++	if (error <= 0)
++		return;
++	for (file = ctx->open_files; file; file = file->next)
++		if (file->ino == ino && !file->write_error)
++			file->write_error = error;
++}
++
++static int ntfsaccess_pending_write_error(fuse_ino_t ino, struct open_file *file)
++{
++	if (file)
++		return file->write_error;
++	for (file = ctx->open_files; file; file = file->next)
++		if (file->ino == ino && file->write_error)
++			return file->write_error;
++	return 0;
++}
++
++static void ntfs_fuse_flush(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
++{
++	struct open_file *file = fi ? (struct open_file *)(long)fi->fh : NULL;
++	fuse_reply_err(req, ntfsaccess_pending_write_error(ino, file));
++}
++
+ static void ntfs_fuse_write(fuse_req_t req, fuse_ino_t ino, const char *buf, 
+ 			size_t size, off_t offset,
+ 			struct fuse_file_info *fi)
+@@ -1909,8 +1938,8 @@
+ 	}
+ 	while (size) {
+ 		s64 ret = ntfs_attr_pwrite(na, offset, size, buf + total);
+-		if (ret <= 0) {
+-			res = -errno;
++		if (ret <= 0 || ret > (s64)size) {
++			res = ret < 0 && errno ? -errno : -EIO;
+ 			goto exit;
+ 		}
+ 		size   -= ret;
+@@ -1939,9 +1968,10 @@
+ 		set_archive(ni);
+ 	if (ntfs_inode_close(ni))
+ 		set_fuse_error(&res);
+-	if (res < 0)
++	if (res < 0) {
++		ntfsaccess_save_write_error(ino, -res);
+ 		fuse_reply_err(req, -res);
+-	else
++	} else
+ 		fuse_reply_write(req, res);
+ }
+ 
+@@ -2612,6 +2642,7 @@
+ 			of->parent = 0;
+ 			of->ino = e->ino;
+ 			of->state = state;
++				of->write_error = 0;
+ 			of->adaptive_mtime = FALSE;
+ 			of->adaptive_mtime_seen_write = FALSE;
+ 			of->adaptive_mtime_dirty = FALSE;
+@@ -2621,7 +2652,8 @@
+ 				ctx->open_files->previous = of;
+ 			ctx->open_files = of;
+ 			fi->fh = (long)of;
+-		}
++		} else
++			res = -ENOMEM;
+ 	}
+ 	return res;
+ }
+@@ -3223,6 +3255,8 @@
+ 	if (ntfs_inode_close(ni))
+ 		set_fuse_error(&res);
+ out:    
++	if (!res && of && of->write_error)
++		res = -of->write_error;
+ 		/* remove the associate ghost file (even if release failed) */
+ 	if (of) {
+ 		if (of->state & CLOSE_GHOST) {
+@@ -3293,6 +3327,10 @@
+ 	if (!res && ntfs_device_sync(ctx->vol->dev))
+ 		res = errno;
+ 	if (res)
++		ntfsaccess_save_write_error(ino, res);
++	else
++		res = ntfsaccess_pending_write_error(ino, of);
++	if (res)
+ 		fuse_reply_err(req, res);
+ 	else
+ 		fuse_reply_err(req, 0);
+@@ -4388,6 +4426,7 @@
+ 	.releasedir	= ntfs_fuse_releasedir,
+ 	.open		= ntfs_fuse_open,
+ 	.release	= ntfs_fuse_release,
++	.flush		= ntfs_fuse_flush,
+ 	.read		= ntfs_fuse_read,
+ 	.write		= ntfs_fuse_write,
+ 	.setattr	= ntfs_fuse_setattr,

@@ -22,11 +22,19 @@ let package = Package(
         ),
         .target(
             name: "NTFSAccessCore",
-            dependencies: ["NTFSAccessShared"]
+            dependencies: ["NTFSAccessShared"],
+            linkerSettings: [
+                .linkedFramework("DiskArbitration"),
+                .linkedFramework("IOKit"),
+                .linkedFramework("Security")
+            ]
         ),
         .target(
             name: "NTFSMountDaemonCore",
-            dependencies: ["NTFSAccessCore", "NTFSAccessShared"]
+            dependencies: ["NTFSAccessCore", "NTFSAccessShared"],
+            linkerSettings: [
+                .linkedFramework("Security")
+            ]
         ),
         .executableTarget(
             name: "mountd",
@@ -42,10 +50,8 @@ let package = Package(
         ),
         .executableTarget(
             name: "NTFSMenuApp",
-            dependencies: ["NTFSMountDaemonCore", "NTFSAccessShared"],
-            resources: [
-                .process("Resources")
-            ]
+            dependencies: ["NTFSMountDaemonCore", "NTFSAccessCore", "NTFSAccessShared"],
+            exclude: ["Resources"]
         ),
         .executableTarget(
             name: "newfs_ntfsaccess",

@@ -1,34 +1,30 @@
-# NTFS Access 1.0.2
+# NTFS Access 1.0.3
 
-This release adds dashboard controls for how NTFS Access starts when you log in.
+This update improves how NTFS Access handles file saves and drive reconnections in Finder.
 
-## What's New
+## What's changed
 
-- Adds `Start with this Mac` to the NTFS Drives dashboard.
-- Adds `Start minimized` to keep the dashboard hidden at login while leaving the menu bar icon available.
-- When `Start minimized` is off, NTFS Access can show the dashboard automatically after login.
-- Keeps manual opening simple: clicking the menu bar icon still brings the dashboard forward.
+- Apps get clearer feedback when a drive cannot finish writing a file, including when space runs out.
+- NTFS Access checks that it is still working with the same drive before retrying a mount after a disconnect.
+- Turning on **Start minimized** now enables **Start with this Mac**. Turning off automatic startup clears both settings.
+- The installer checks whether it can update the filesystem bundle before switching the background service.
 
-## Install Notes
+## Install or upgrade
 
-1. Install and approve macFUSE first.
-2. Install `NTFSAccess-installer.pkg`.
-3. Enable Full Disk Access for `NTFS Access.app`.
-4. Replug the NTFS drive or click `Fix` in the dashboard.
+Use an Apple silicon Mac running macOS 13 or later. Back up important files and eject connected NTFS drives before upgrading.
 
-The app bundle inside the package is ad-hoc signed. The installer package is unsigned and not notarized. macOS may show security or privacy prompts.
+1. Install and approve [macFUSE](https://macfuse.github.io) if needed. Restart your Mac if prompted.
+2. Open `NTFSAccess-installer.pkg` in Finder and follow the installer.
+3. In **System Settings > Privacy & Security > Full Disk Access**, check that **NTFS Access** is enabled. macOS may ask you to approve it again.
+4. Reconnect your drive. Open the menu bar dashboard and check that the partition shows read/write access before saving files.
 
-## Known Limits
+The app is ad hoc signed. The installer is unsigned and has not been notarized by Apple. macOS may block installation or ask for approval. If the installer reports that it cannot update the filesystem bundle, stop the upgrade and check installation permissions before retrying.
 
-- Developer ID signing and notarization are not included yet.
-- Windows-created dirty, hibernated, sparse, compressed, EFS, alternate data stream, reparse point, and junction fixtures are not covered by this release.
-- 4Kn or unusual-sector hardware is not covered by this release.
-- Apple Disk Utility may keep live partition plus/minus controls disabled for some NTFS disks. NTFS Access provides command-line diagnostics and recovery, but it cannot force Apple's UI to offer live NTFS resizing.
+## Limits
 
-## SHA-256
+- A drive left in an unsafe state by Windows may stay read-only. Safely eject it in Windows before reconnecting it to your Mac.
+- The command-line partition tool can preview changes only. This release cannot resize partitions in Disk Utility.
 
-`NTFSAccess-installer.pkg`
+## Installer SHA-256
 
-```text
-5734a08a1c35667248a19d5afbe9c5bbee32b12f33a2523851b2eb2879d02a0b
-```
+`58a8a7fd2041a74abfae6e934514bd08a82d736786de20d22cfe6b3502a0e963`

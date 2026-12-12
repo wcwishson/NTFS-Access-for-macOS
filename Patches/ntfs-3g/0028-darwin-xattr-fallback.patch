@@ -1,0 +1,57 @@
+--- a/src/lowntfs-3g.c
++++ b/src/lowntfs-3g.c
+@@ -3377,6 +3377,13 @@
+ }
+ 
+ #ifdef HAVE_SETXATTR
++
++/* Darwin uses ENOTSUP to delegate unsupported attributes to AppleDouble. */
++#if defined(__APPLE__) || defined(__DARWIN__)
++#define NTFSACCESS_XATTR_FALLBACK_ERRNO ENOTSUP
++#else
++#define NTFSACCESS_XATTR_FALLBACK_ERRNO EOPNOTSUPP
++#endif
+ 
+ /*
+  *		  Name space identifications and prefixes
+@@ -3553,6 +3560,13 @@
+ 	int ret = 0;
+ #if !KERNELPERMS | (POSIXACLS & !KERNELACLS)
+ 	struct SECURITY_CONTEXT security;
++#endif
++
++#if defined(__APPLE__) || defined(__DARWIN__)
++	if (ctx->streams == NF_STREAMS_INTERFACE_NONE) {
++		fuse_reply_err(req, NTFSACCESS_XATTR_FALLBACK_ERRNO);
++		return;
++	}
+ #endif
+ 
+ #if !KERNELPERMS | (POSIXACLS & !KERNELACLS)
+@@ -3709,7 +3723,7 @@
+ 		return;
+ 	}
+ 	if (ctx->streams == NF_STREAMS_INTERFACE_NONE) {
+-		res = -EOPNOTSUPP;
++		res = -NTFSACCESS_XATTR_FALLBACK_ERRNO;
+ 		goto out;
+ 	}
+ 	namespace = xattr_namespace(name);
+@@ -3914,7 +3928,7 @@
+ 	}
+ 	if ((ctx->streams != NF_STREAMS_INTERFACE_XATTR)
+ 	    && (ctx->streams != NF_STREAMS_INTERFACE_OPENXATTR)) {
+-		res = -EOPNOTSUPP;
++		res = -NTFSACCESS_XATTR_FALLBACK_ERRNO;
+ 		goto out;
+ 		}
+ 	namespace = xattr_namespace(name);
+@@ -4164,7 +4178,7 @@
+ 	}
+ 	if ((ctx->streams != NF_STREAMS_INTERFACE_XATTR)
+ 	    && (ctx->streams != NF_STREAMS_INTERFACE_OPENXATTR)) {
+-		res = -EOPNOTSUPP;
++		res = -NTFSACCESS_XATTR_FALLBACK_ERRNO;
+ 		goto out;
+ 	}
+ 	namespace = xattr_namespace(name);

@@ -1,8 +1,23 @@
 import Foundation
 
 public enum FileSystemPersonalityInspector {
+    struct Snapshot {
+        let formatterRegistered: Bool
+        let ntfsPersonalities: [String]
+    }
+
     public static func listFormattableFileSystems() throws -> String {
         try Shell.runChecked("/usr/sbin/diskutil", ["listFilesystems"], timeout: 20).stdout
+    }
+
+    static func snapshot(listProvider: () throws -> String) -> Snapshot {
+        guard let output = try? listProvider() else {
+            return Snapshot(formatterRegistered: false, ntfsPersonalities: [])
+        }
+        return Snapshot(
+            formatterRegistered: formatterPersonalityRegistered(in: output),
+            ntfsPersonalities: detectedNTFSPersonalities(in: output)
+        )
     }
 
     public static func formatterPersonalityRegistered(name: String = NTFSAccessPaths.formatterPersonalityName) -> Bool {
@@ -10,6 +25,13 @@ public enum FileSystemPersonalityInspector {
             return false
         }
 
+        return formatterPersonalityRegistered(in: output, name: name)
+    }
+
+    private static func formatterPersonalityRegistered(
+        in output: String,
+        name: String = NTFSAccessPaths.formatterPersonalityName
+    ) -> Bool {
         return output
             .localizedCaseInsensitiveContains(name)
             || output.localizedCaseInsensitiveContains(NTFSAccessPaths.formatterUserVisibleName)
@@ -20,6 +42,10 @@ public enum FileSystemPersonalityInspector {
             return []
         }
 
+        return detectedNTFSPersonalities(in: output)
+    }
+
+    private static func detectedNTFSPersonalities(in output: String) -> [String] {
         let ignoredPrefixes = ["PERSONALITY", "These ", "When ", "Certain ", "Formattable "]
         var names: [String] = []
 

@@ -3,6 +3,7 @@ import Foundation
 @objc
 public protocol NTFSAccessXPCProtocol {
     // Read-only status calls. These must not change mount daemon state.
+    func getDashboardState(_ reply: @escaping (DashboardStateDTO) -> Void)
     func getServiceState(_ reply: @escaping (ServiceStateDTO) -> Void)
     func getVolumeStates(_ reply: @escaping ([VolumeStateDTO]) -> Void)
 
@@ -28,6 +29,44 @@ public enum XPCInterfaceFactory {
             argumentIndex: 0,
             ofReply: true
         )
+        let serviceStateReplyClasses = NSSet(array: [ServiceStateDTO.self]) as! Set<AnyHashable>
+        interface.setClasses(
+            serviceStateReplyClasses,
+            for: #selector(NTFSAccessXPCProtocol.getServiceState(_:)),
+            argumentIndex: 0,
+            ofReply: true
+        )
+        let dashboardReplyClasses = NSSet(array: [
+            DashboardStateDTO.self,
+            ServiceStateDTO.self,
+            NSArray.self,
+            VolumeStateDTO.self
+        ]) as! Set<AnyHashable>
+        interface.setClasses(
+            dashboardReplyClasses,
+            for: #selector(NTFSAccessXPCProtocol.getDashboardState(_:)),
+            argumentIndex: 0,
+            ofReply: true
+        )
+        let operationResultReplyClasses = NSSet(array: [OperationResultDTO.self]) as! Set<AnyHashable>
+        let operationSelectors: [Selector] = [
+            #selector(NTFSAccessXPCProtocol.scanNow(_:)),
+            #selector(NTFSAccessXPCProtocol.scanNowBlocking(_:)),
+            #selector(NTFSAccessXPCProtocol.retryMounts(_:)),
+            #selector(NTFSAccessXPCProtocol.retryMountsBlocking(_:)),
+            #selector(NTFSAccessXPCProtocol.repairVolume(stableIdentity:actionRawValue:reply:)),
+            #selector(NTFSAccessXPCProtocol.ejectVolume(stableIdentity:reply:)),
+            #selector(NTFSAccessXPCProtocol.setNotificationsEnabled(_:reply:)),
+            #selector(NTFSAccessXPCProtocol.setDurabilityMode(_:reply:))
+        ]
+        for selector in operationSelectors {
+            interface.setClasses(
+                operationResultReplyClasses,
+                for: selector,
+                argumentIndex: 0,
+                ofReply: true
+            )
+        }
         return interface
     }
 }

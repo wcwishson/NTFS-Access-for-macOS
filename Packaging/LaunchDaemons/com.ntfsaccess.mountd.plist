@@ -6,7 +6,7 @@
     <string>com.ntfsaccess.mountd</string>
     <key>ProgramArguments</key>
     <array>
-      <string>/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp</string>
+      <string>/Library/NTFSAccess/PrivilegedRuntime/Contents/MacOS/NTFSMenuApp</string>
       <string>--mountd</string>
     </array>
     <key>AssociatedBundleIdentifiers</key>

@@ -8,6 +8,7 @@ public final class DaemonSettingsStore {
 
     private let fileURL: URL
     private let fileManager: FileManager
+    private let lock = NSLock()
 
     public init(
         fileURL: URL = URL(fileURLWithPath: NTFSAccessPaths.daemonSettingsPath),
@@ -18,6 +19,29 @@ public final class DaemonSettingsStore {
     }
 
     public func load() -> DaemonSettings {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadUnlocked()
+    }
+
+    public func save(_ settings: DaemonSettings) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try saveUnlocked(settings)
+    }
+
+    @discardableResult
+    public func update(_ body: (inout DaemonSettings) -> Void) throws -> DaemonSettings {
+        lock.lock()
+        defer { lock.unlock() }
+
+        var settings = loadUnlocked()
+        body(&settings)
+        try saveUnlocked(settings)
+        return settings
+    }
+
+    private func loadUnlocked() -> DaemonSettings {
         guard fileManager.fileExists(atPath: fileURL.path) else {
             return DaemonSettings()
         }
@@ -27,7 +51,7 @@ public final class DaemonSettingsStore {
             let persisted = try PropertyListDecoder().decode(PersistedSettings.self, from: data)
             return DaemonSettings(
                 notificationsEnabled: persisted.notificationsEnabled ?? true,
-                durabilityMode: persisted.durabilityMode ?? .performance
+                durabilityMode: persisted.durabilityMode ?? MountDurabilityMode.defaultMode
             )
         } catch {
             Log.warning("Unable to load daemon settings from \(fileURL.path): \(error.localizedDescription)")
@@ -35,7 +59,7 @@ public final class DaemonSettingsStore {
         }
     }
 
-    public func save(_ settings: DaemonSettings) throws {
+    private func saveUnlocked(_ settings: DaemonSettings) throws {
         let directoryURL = fileURL.deletingLastPathComponent()
         try fileManager.createDirectory(
             at: directoryURL,

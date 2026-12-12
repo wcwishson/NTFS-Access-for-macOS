@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import Security
 
 public enum DependencyChecker {
     static let unsafeToolchainLookupFlag = "NTFSACCESS_ALLOW_UNSAFE_TOOLCHAIN_LOOKUP"
@@ -14,6 +15,48 @@ public enum DependencyChecker {
     struct BinaryResolution {
         let path: String?
         let rejectionMessages: [String]
+    }
+
+    struct BinaryResolutionCache {
+        private struct Key: Hashable {
+            let binary: String
+            let includePATHLookup: Bool
+            let fallbackDirectories: [String]
+        }
+
+        private var values: [Key: BinaryResolution] = [:]
+
+        mutating func resolve(
+            named binary: String,
+            includePATHLookup: Bool,
+            fallbackDirectories: [String],
+            resolver: () -> BinaryResolution
+        ) -> BinaryResolution {
+            let key = Key(
+                binary: binary,
+                includePATHLookup: includePATHLookup,
+                fallbackDirectories: fallbackDirectories
+            )
+            if let cached = values[key] {
+                return cached
+            }
+
+            let resolution = resolver()
+            values[key] = resolution
+            return resolution
+        }
+    }
+
+    struct MacFUSERuntimeProbe: Equatable {
+        let isLoaded: Bool?
+        let version: String?
+        let versionIsAuthoritative: Bool
+
+        init(isLoaded: Bool?, version: String?, versionIsAuthoritative: Bool = true) {
+            self.isLoaded = isLoaded
+            self.version = version
+            self.versionIsAuthoritative = versionIsAuthoritative
+        }
     }
 
     public static func run(requireRoot: Bool = false) -> DependencyReport {
@@ -34,25 +77,44 @@ public enum DependencyChecker {
         architectureProvider: () -> String
     ) -> DependencyReport {
         let privilegedRuntime = requireRoot || geteuid() == 0
-        return run(
-            requireRoot: requireRoot,
-            macFUSEKernelLoaded: macFUSEKernelLoaded,
-            architectureProvider: architectureProvider,
-            toolResolver: { binary, includePATHLookup, fallbackDirectories in
-                DependencyChecker.resolveBinary(
-                    named: binary,
-                    includePATHLookup: includePATHLookup,
-                    fallbackDirectories: fallbackDirectories,
-                    privilegedRuntime: privilegedRuntime
-                )
-            },
-            toolDiagnosticsResolver: { binary, includePATHLookup, fallbackDirectories in
-                DependencyChecker.resolveBinaryDetailed(
+        var resolutionCache = BinaryResolutionCache()
+
+        func resolveTool(
+            named binary: String,
+            includePATHLookup: Bool,
+            fallbackDirectories: [String]
+        ) -> BinaryResolution {
+            resolutionCache.resolve(
+                named: binary,
+                includePATHLookup: includePATHLookup,
+                fallbackDirectories: fallbackDirectories
+            ) {
+                resolveBinaryDetailed(
                     named: binary,
                     includePATHLookup: includePATHLookup,
                     fallbackDirectories: fallbackDirectories,
                     environment: ProcessInfo.processInfo.environment,
                     privilegedRuntime: privilegedRuntime
+                )
+            }
+        }
+
+        return run(
+            requireRoot: requireRoot,
+            macFUSEKernelLoaded: macFUSEKernelLoaded,
+            architectureProvider: architectureProvider,
+            toolResolver: { binary, includePATHLookup, fallbackDirectories in
+                resolveTool(
+                    named: binary,
+                    includePATHLookup: includePATHLookup,
+                    fallbackDirectories: fallbackDirectories
+                ).path
+            },
+            toolDiagnosticsResolver: { binary, includePATHLookup, fallbackDirectories in
+                resolveTool(
+                    named: binary,
+                    includePATHLookup: includePATHLookup,
+                    fallbackDirectories: fallbackDirectories
                 ).rejectionMessages
             }
         )
@@ -67,18 +129,18 @@ public enum DependencyChecker {
         formatterBundleInstalledProvider: () -> Bool = {
             FileManager.default.fileExists(atPath: NTFSAccessPaths.formatterInfoPlistPath)
         },
-        formatterPersonalityRegisteredProvider: () -> Bool = {
-            FileSystemPersonalityInspector.formatterPersonalityRegistered()
-        },
+        formatterListingProvider: () throws -> String = FileSystemPersonalityInspector.listFormattableFileSystems,
         formatterProbeOrdersProvider: () -> [String: Int] = {
             FileSystemPersonalityInspector.formatterProbeOrders()
         },
-        detectedNTFSPersonalitiesProvider: () -> [String] = {
-            FileSystemPersonalityInspector.detectedNTFSPersonalities()
-        },
         installedAppSignatureProvider: () -> String = installedAppSignatureDescription,
         runningMountDaemonProgramProvider: () -> String? = runningMountDaemonProgramPath,
-        installedMountWrapperUsesAppHelperProvider: () -> Bool = installedMountWrapperUsesAppHelper
+        installedMountWrapperUsesAppHelperProvider: () -> Bool = installedMountWrapperUsesAppHelper,
+        macFUSERuntimeProvider: (() -> MacFUSERuntimeProbe)? = nil,
+        macFUSEInstalledVersionProvider: (String?) -> String? = { helperPath in
+            installedMacFUSEVersion(forHelperPath: helperPath)
+        },
+        macFUSEActiveAuxKCVersionProvider: () -> String? = detectMacFUSEActiveAuxKCVersion
     ) -> DependencyReport {
         var mountIssues: [String] = []
         var formatIssues: [String] = []
@@ -110,17 +172,45 @@ public enum DependencyChecker {
             ]
         )
         let formatterBundleInstalled = formatterBundleInstalledProvider()
-        let formatterRegistered = formatterPersonalityRegisteredProvider()
+        let formatterSnapshot = FileSystemPersonalityInspector.snapshot(listProvider: formatterListingProvider)
+        let formatterRegistered = formatterSnapshot.formatterRegistered
         let formatterProbeOrders = formatterProbeOrdersProvider()
-        let ntfsPersonalities = detectedNTFSPersonalitiesProvider()
+        let ntfsPersonalities = formatterSnapshot.ntfsPersonalities
         let appSignature = installedAppSignatureProvider()
         let runningMountDaemonProgram = runningMountDaemonProgramProvider()
         let runningMountDaemonSignature = signatureDescription(forPath: runningMountDaemonProgram)
         let mountWrapperUsesAppHelper = installedMountWrapperUsesAppHelperProvider()
+        let macFUSEInstalledVersion = macFUSEInstalledVersionProvider(macfuse)
+        let macFUSERuntime: MacFUSERuntimeProbe = {
+            if let macFUSERuntimeProvider {
+                return macFUSERuntimeProvider()
+            }
+            if let macFUSEKernelLoaded {
+                return MacFUSERuntimeProbe(
+                    isLoaded: macFUSEKernelLoaded(),
+                    version: nil,
+                    versionIsAuthoritative: false
+                )
+            }
+            return detectMacFUSERuntime()
+        }()
+        let macFUSEActiveAuxKCVersion = macFUSERuntime.isLoaded == false
+            ? macFUSEActiveAuxKCVersionProvider()
+            : nil
+        let macFUSEReadiness = macFUSEReadiness(
+            helperPath: macfuse,
+            installedVersion: macFUSEInstalledVersion,
+            activeAuxKCVersion: macFUSEActiveAuxKCVersion,
+            runtime: macFUSERuntime
+        )
 
         if ntfs3g == nil {
             mountIssues.append("Missing ntfs-3g (install the managed toolchain with: ./scripts/bootstrap_ntfs_toolchain.sh --install-build-deps, then sudo ./scripts/bootstrap_ntfs_toolchain.sh)")
             advisoryNotes.append("Current Homebrew ntfs-3g packaging is Linux-only on this macOS host; use the repo bootstrap script to install the managed NTFS toolchain.")
+        }
+
+        if runningMountDaemonProgram == nil {
+            mountIssues.append("NTFS Access mount daemon is not running; restart or reinstall NTFS Access before mounting.")
         }
 
         if ntfs3g != nil && ntfs3gProbe == nil {
@@ -130,13 +220,27 @@ public enum DependencyChecker {
         if macfuse == nil {
             mountIssues.append("Missing macFUSE mount helper (install: brew install --cask macfuse or use https://macfuse.github.io)")
         } else {
-            switch macFUSEKernelLoaded?() ?? detectMacFUSEKernelLoaded() {
-            case .some(true):
+            switch macFUSEReadiness {
+            case .ready:
+                if macFUSERuntime.isLoaded == false,
+                   let activeVersion = macFUSEActiveAuxKCVersion {
+                    advisoryNotes.append("macFUSE version \(activeVersion) is present in the active boot image and will activate on the first mount")
+                } else if macFUSERuntime.isLoaded == true,
+                   macFUSERuntime.versionIsAuthoritative,
+                   (macFUSEInstalledVersion == nil || macFUSERuntime.version == nil) {
+                    advisoryNotes.append("macFUSE is loaded, but installed and loaded version metadata could not both be read; compatibility will be verified by the mount attempt")
+                }
                 break
-            case .some(false):
-                advisoryNotes.append("macFUSE kernel extension not loaded yet; the first real NTFS mount may ask macOS to approve macFUSE in System Settings -> Privacy & Security and then reboot")
-            case .none:
-                advisoryNotes.append("Unable to determine if macFUSE kernel extension is loaded; ensure it is approved in System Settings if required")
+            case .installedNotLoaded:
+                mountIssues.append("macFUSE installed files\(versionDescription(macFUSEInstalledVersion)) but its runtime is not loaded; approve macFUSE in System Settings -> Privacy & Security, then reboot macOS and retry")
+            case .restartRequired:
+                mountIssues.append("macFUSE installed files\(versionDescription(macFUSEInstalledVersion)) but the active boot image contains\(versionDescription(macFUSEActiveAuxKCVersion)); restart macOS to activate the approved update, then retry")
+            case .runtimeUnknown:
+                advisoryNotes.append("macFUSE installed files\(versionDescription(macFUSEInstalledVersion)), but the loaded runtime could not be inspected; compatibility will be verified by the mount attempt")
+            case .versionMismatch:
+                mountIssues.append("macFUSE version mismatch: installed files\(versionDescription(macFUSEInstalledVersion)) but loaded runtime\(versionDescription(macFUSERuntime.version)); reboot macOS after the macFUSE update, then rerun the readiness check")
+            case .notInstalled:
+                break
             }
         }
 
@@ -184,11 +288,11 @@ public enum DependencyChecker {
         if appSignature.localizedCaseInsensitiveContains("adhoc") {
             advisoryNotes.append("Installed NTFS Access.app is ad-hoc signed. macOS may treat each rebuilt installer as a new privacy identity, so Full Disk Access can require removing and re-adding /Applications/NTFS Access.app after reinstalling.")
         } else if appSignature.localizedCaseInsensitiveContains("NTFS Access Local Signing") {
-            advisoryNotes.append("Installed NTFS Access.app uses the stable local signing identity. Full Disk Access should survive rebuilds after one fresh approval of this identity.")
+            advisoryNotes.append("Installed NTFS Access.app uses the stable local signing identity. This can preserve Full Disk Access across some rebuilds, but macOS may still require fresh approval after a helper replacement, system change, or privacy-state reset.")
         }
 
         if formatterBundleInstalled && !mountWrapperUsesAppHelper {
-            mountIssues.append("Filesystem mount wrapper is not delegating through /Applications/NTFS Access.app; raw-disk privacy approval may attach to a hidden helper instead of the app you can approve in System Settings")
+            mountIssues.append("Filesystem mount wrapper is not delegating through the protected NTFS Access runtime; reinstall NTFS Access so its raw-disk helper keeps the same privacy identity as the app in System Settings")
         }
 
         return DependencyReport(
@@ -200,6 +304,10 @@ public enum DependencyChecker {
             ntfsfixPath: ntfsfix,
             ntfslabelPath: ntfslabel,
             macFUSEHelperPath: macfuse,
+            macFUSEInstalledVersion: macFUSEInstalledVersion,
+            macFUSELoadedVersion: macFUSERuntime.version,
+            macFUSEActiveAuxKCVersion: macFUSEActiveAuxKCVersion,
+            macFUSEReadiness: macFUSEReadiness,
             formatterBundlePath: NTFSAccessPaths.formatterBundlePath,
             formatterBundleInstalled: formatterBundleInstalled,
             formatterPersonalityRegistered: formatterRegistered,
@@ -401,6 +509,17 @@ public enum DependencyChecker {
         return nil
     }
 
+    public static func isTrustedToolPath(
+        _ path: String,
+        binaryName: String? = nil
+    ) -> Bool {
+        trustedToolPathRejectionReason(
+            path,
+            binaryName: binaryName,
+            validateCompanionLibrary: binaryName.map(ntfsToolNamesRequiringLibrary.contains) ?? false
+        ) == nil
+    }
+
     private enum TrustedPathType {
         case regularFile
         case directory
@@ -474,72 +593,320 @@ public enum DependencyChecker {
             .path
     }
 
-    private static func detectMacFUSEKernelLoaded() -> Bool? {
+    static func installedMacFUSEVersion(forHelperPath helperPath: String?) -> String? {
+        guard let helperPath else {
+            return nil
+        }
+
+        var candidates: [URL] = []
+        var seen = Set<String>()
+        for helperURL in [
+            URL(fileURLWithPath: helperPath).standardized,
+            URL(fileURLWithPath: helperPath).resolvingSymlinksInPath().standardized
+        ] {
+            var directory = helperURL.deletingLastPathComponent()
+            for _ in 0..<8 where directory.path != "/" {
+                let candidate = directory.appendingPathComponent("Info.plist")
+                if seen.insert(candidate.path).inserted {
+                    candidates.append(candidate)
+                }
+                let parent = directory.deletingLastPathComponent()
+                if parent.path == directory.path {
+                    break
+                }
+                directory = parent
+            }
+        }
+
+        for infoPlistPath in candidates {
+            guard let data = FileManager.default.contents(atPath: infoPlistPath.path),
+                  let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                  let identifier = plist["CFBundleIdentifier"] as? String,
+                  identifier.localizedCaseInsensitiveContains("macfuse") else {
+                continue
+            }
+
+            for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+                if let version = plist[key] as? String,
+                   let normalized = normalizedVersion(version) {
+                    return normalized
+                }
+            }
+        }
+        return nil
+    }
+
+    static func parseMacFUSERuntime(output: String, status: Int32) -> MacFUSERuntimeProbe {
+        guard status == 0 else {
+            return MacFUSERuntimeProbe(isLoaded: nil, version: nil, versionIsAuthoritative: false)
+        }
+
+        guard let line = output
+            .split(separator: "\n")
+            .map(String.init)
+            .first(where: { line in
+                let lowercased = line.lowercased()
+                return lowercased.contains("io.macfuse.filesystems.macfuse")
+                    || lowercased.contains("org.filesystems.macfuse")
+            }) else {
+            return MacFUSERuntimeProbe(isLoaded: false, version: nil)
+        }
+
+        let version: String? = {
+            guard let open = line.firstIndex(of: "("),
+                  let close = line[open...].firstIndex(of: ")"),
+                  open < close else {
+                return nil
+            }
+            return normalizedVersion(String(line[line.index(after: open)..<close]))
+        }()
+        return MacFUSERuntimeProbe(isLoaded: true, version: version)
+    }
+
+    static func parseMacFUSEActiveAuxKCVersion(output: String, status: Int32) -> String? {
+        guard status == 0,
+              let line = output
+                .split(separator: "\n")
+                .map(String.init)
+                .first(where: { line in
+                    let lowercased = line.lowercased()
+                    return lowercased.contains("io.macfuse.filesystems.macfuse")
+                        || lowercased.contains("org.filesystems.macfuse")
+                }) else {
+            return nil
+        }
+
+        let fields = line.split(whereSeparator: { $0.isWhitespace })
+        guard fields.count >= 2 else {
+            return nil
+        }
+        return normalizedVersion(String(fields[1]).trimmingCharacters(in: CharacterSet(charactersIn: "()")))
+    }
+
+    static func parseActiveAuxKCPath(output: String, status: Int32) -> String? {
+        guard status == 0 else {
+            return nil
+        }
+        let prefix = "auxiliary kext collection at "
+        guard let line = output
+            .split(separator: "\n")
+            .map(String.init)
+            .first(where: { $0.hasPrefix(prefix) }),
+              let metadataStart = line.range(of: " (", options: .backwards) else {
+            return nil
+        }
+        let path = String(line[line.index(line.startIndex, offsetBy: prefix.count)..<metadataStart.lowerBound])
+        return path.hasPrefix("/") ? path : nil
+    }
+
+    private static func detectMacFUSERuntime() -> MacFUSERuntimeProbe {
         guard let result = try? Shell.run("/usr/sbin/kextstat", []) else {
-            return nil
+            return MacFUSERuntimeProbe(isLoaded: nil, version: nil, versionIsAuthoritative: false)
+        }
+        return parseMacFUSERuntime(output: result.stdout, status: result.status)
+    }
+
+    static func macFUSERuntimeIsLoaded() -> Bool? {
+        detectMacFUSERuntime().isLoaded
+    }
+
+    private static func detectMacFUSEActiveAuxKCVersion() -> String? {
+        inspectMacFUSEActiveAuxKCVersion()
+    }
+
+    private static func inspectMacFUSEActiveAuxKCVersion() -> String? {
+        if let metadata = try? Shell.run(
+            "/usr/bin/kmutil",
+            ["inspect", "--show-collection-metadata"],
+            timeout: 8
+        ), let activeAuxKC = parseActiveAuxKCPath(
+            output: metadata.stdout + "\n" + metadata.stderr,
+            status: metadata.status
+        ), FileManager.default.fileExists(atPath: activeAuxKC),
+           let result = try? Shell.run(
+            "/usr/bin/kmutil",
+            ["inspect", "-A", activeAuxKC, "--show-extension-info", "--no-header"],
+            timeout: 8
+           ), result.status == 0 {
+            return parseMacFUSEActiveAuxKCVersion(
+                output: result.stdout + "\n" + result.stderr,
+                status: result.status
+            )
         }
 
-        guard result.status == 0 else {
+        let fallbackCandidates = [
+            "/private/var/db/KernelExtensionManagement/KernelCollections/AuxiliaryKernelCollection.kc",
+            "/Library/KernelCollections/AuxiliaryKernelExtensions.kc",
+            "/System/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
+        ]
+        guard let activeAuxKC = fallbackCandidates.first(where: { FileManager.default.fileExists(atPath: $0) }),
+              let result = try? Shell.run(
+                "/usr/bin/kmutil",
+                ["inspect", "-A", activeAuxKC, "--show-extension-info", "--no-header"],
+                timeout: 8
+              ) else {
             return nil
         }
+        return parseMacFUSEActiveAuxKCVersion(
+            output: result.stdout + "\n" + result.stderr,
+            status: result.status
+        )
+    }
 
-        return result.stdoutTrimmed.localizedCaseInsensitiveContains("macfuse")
+    private static func macFUSEReadiness(
+        helperPath: String?,
+        installedVersion: String?,
+        activeAuxKCVersion: String?,
+        runtime: MacFUSERuntimeProbe
+    ) -> MacFUSEReadiness {
+        guard helperPath != nil else {
+            return .notInstalled
+        }
+        guard let isLoaded = runtime.isLoaded else {
+            return .runtimeUnknown
+        }
+        guard isLoaded else {
+            guard let installedVersion, let activeAuxKCVersion else {
+                return .installedNotLoaded
+            }
+            return installedVersion == activeAuxKCVersion ? .ready : .restartRequired
+        }
+        guard runtime.versionIsAuthoritative else {
+            return .ready
+        }
+        guard let installedVersion,
+              let loadedVersion = runtime.version else {
+            return .ready
+        }
+        return installedVersion == loadedVersion ? .ready : .versionMismatch
+    }
+
+    private static func normalizedVersion(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func versionDescription(_ version: String?) -> String {
+        version.map { " version \($0)" } ?? " version unknown"
     }
 
     private static func installedAppSignatureDescription() -> String {
         signatureDescription(forPath: NTFSAccessPaths.appBundlePath, missingDescription: "not installed")
     }
 
-    private static func signatureDescription(forPath path: String?, missingDescription: String = "not running") -> String {
+    static func signatureDescription(forPath path: String?, missingDescription: String = "not running") -> String {
         guard let path, FileManager.default.fileExists(atPath: path) else {
             return missingDescription
         }
 
-        guard let result = try? Shell.run("/usr/bin/codesign", ["-dv", "--verbose=2", path], timeout: 8) else {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, SecCSFlags(), &code) == errSecSuccess,
+              let code else {
             return "unknown"
         }
 
-        let output = result.stderrTrimmed.isEmpty ? result.stdoutTrimmed : result.stderrTrimmed
-        if output.localizedCaseInsensitiveContains("Signature=adhoc") {
+        // Display metadata only. Privileged client validation remains in XPCClientTrust.
+        var information: CFDictionary?
+        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess,
+              let information else {
+            return "unknown"
+        }
+        let metadata = information as NSDictionary
+        guard metadata[kSecCodeInfoIdentifier] is String else {
+            return "unknown"
+        }
+        if let flags = metadata[kSecCodeInfoFlags] as? NSNumber,
+           SecCodeSignatureFlags(rawValue: flags.uint32Value).contains(.adhoc) {
             return "adhoc"
         }
-        if let authorityLine = output
-            .split(separator: "\n")
-            .map(String.init)
-            .first(where: { $0.hasPrefix("Authority=") }) {
-            return authorityLine
+        if let certificates = metadata[kSecCodeInfoCertificates] as? [SecCertificate],
+           let signer = certificates.first {
+            var name: CFString?
+            if SecCertificateCopyCommonName(signer, &name) == errSecSuccess, let name {
+                return "Authority=\(name)"
+            }
         }
-        if let teamLine = output
-            .split(separator: "\n")
-            .map(String.init)
-            .first(where: { $0.hasPrefix("TeamIdentifier=") }) {
-            return teamLine
+        if let team = metadata[kSecCodeInfoTeamIdentifier] as? String {
+            return "TeamIdentifier=\(team)"
         }
-        if result.status == 0 {
-            return "signed"
-        }
-        return "unknown"
+        return "TeamIdentifier=not set"
     }
 
     private static func runningMountDaemonProgramPath() -> String? {
-        guard let result = try? Shell.run("/bin/launchctl", ["print", "system/com.ntfsaccess.mountd"], timeout: 8),
-              result.status == 0 else {
+        if isCurrentMountDaemonInvocation() {
+            return NTFSAccessPaths.privilegedRuntimeExecutablePath
+        }
+
+        if let result = try? Shell.run("/bin/launchctl", ["print", "system/com.ntfsaccess.mountd"], timeout: 8),
+           let program = parseRunningMountDaemonProgram(
+               output: result.stdout + "\n" + result.stderr,
+               status: result.status
+           ) {
+            return program
+        }
+
+        guard let result = try? Shell.run("/bin/ps", ["-axo", "pid=,command="], timeout: 8) else {
+            return nil
+        }
+        return parseMountDaemonProcessList(output: result.stdout + "\n" + result.stderr, status: result.status)
+    }
+
+    static func parseRunningMountDaemonProgram(output: String, status: Int32) -> String? {
+        guard status == 0 else {
             return nil
         }
 
-        let output = result.stdout + "\n" + result.stderr
+        var state: String?
+        var pid: String?
+        var program: String?
         for line in output.split(separator: "\n").map(String.init) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.hasPrefix("program = ") else {
-                continue
+            if trimmed.hasPrefix("state = ") {
+                state = String(trimmed.dropFirst("state = ".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if trimmed.hasPrefix("pid = ") {
+                pid = String(trimmed.dropFirst("pid = ".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if trimmed.hasPrefix("program = ") {
+                program = String(trimmed.dropFirst("program = ".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
             }
-
-            let value = String(trimmed.dropFirst("program = ".count))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return value.isEmpty ? nil : value
         }
 
+        guard state == "running",
+              let pid,
+              Int(pid) != nil,
+              let program,
+              !program.isEmpty else {
+            return nil
+        }
+        return program
+    }
+
+    static func parseMountDaemonProcessList(output: String, status: Int32) -> String? {
+        guard status == 0 else {
+            return nil
+        }
+
+        for line in output.split(separator: "\n") {
+            let fields = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard fields.count >= 3,
+                  Int(fields[0]) != nil,
+                  fields[1] == NTFSAccessPaths.privilegedRuntimeExecutablePath,
+                  fields.dropFirst(2).contains("--mountd") else {
+                continue
+            }
+            return NTFSAccessPaths.privilegedRuntimeExecutablePath
+        }
         return nil
+    }
+
+    static func isCurrentMountDaemonInvocation(
+        executablePath: String? = ProcessInfo.processInfo.arguments.first,
+        arguments: [String] = ProcessInfo.processInfo.arguments
+    ) -> Bool {
+        executablePath == NTFSAccessPaths.privilegedRuntimeExecutablePath
+            && arguments.dropFirst().contains("--mountd")
     }
 
     private static func installedMountWrapperUsesAppHelper() -> Bool {
@@ -549,7 +916,7 @@ public enum DependencyChecker {
             return false
         }
 
-        return source.contains("/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp")
+        return source.contains(NTFSAccessPaths.privilegedRuntimeExecutablePath)
             && source.contains("--mount-helper")
     }
 

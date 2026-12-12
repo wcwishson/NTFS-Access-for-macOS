@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import NTFSAccessCore
 import NTFSAccessShared
 
 enum VolumeStatusColor: String, Sendable {
@@ -77,7 +78,7 @@ struct VolumeStatusRow: Identifiable, Sendable {
         case .unsafeNTFS:
             return "Windows cleanup needed"
         case .ejected:
-            return "Ejected"
+            return "Unmounted"
         case .scanning:
             return "Scanning"
         case .disconnected:
@@ -147,27 +148,79 @@ final class VolumeStatusViewModel {
 
     private let xpcClient: XPCClient
     private var snapshot = DashboardSnapshot.initial
+    private var refreshSequencer = DashboardRefreshSequencer()
+    private var lastAppliedDaemonInstanceIdentifier: String?
+    private var lastAppliedGeneration: Int64?
 
     init(xpcClient: XPCClient = XPCClient()) {
         self.xpcClient = xpcClient
     }
 
     func refresh() {
-        update(isLoading: true, operationMessage: "Refreshing...")
+        guard let refreshID = refreshSequencer.request() else {
+            return
+        }
 
-        xpcClient.getServiceState { [weak self] serviceResult in
+        startRefresh(refreshID)
+    }
+
+    private func startRefresh(_ refreshID: Int) {
+        xpcClient.getDashboardState { [weak self] result in
             Task { @MainActor [weak self] in
-                switch serviceResult {
-                case .success(let dto):
-                    let serviceSnapshot = ServiceDashboardSnapshot(dto: dto)
-                    self?.refreshVolumes(serviceSnapshot: serviceSnapshot)
-                case .failure(let error):
-                    let serviceSnapshot = ServiceDashboardSnapshot(
-                        health: .unavailable,
-                        message: error.localizedDescription
-                    )
-                    self?.refreshVolumes(serviceSnapshot: serviceSnapshot)
+                guard let self else {
+                    return
                 }
+
+                let completion = self.refreshSequencer.complete(refreshID)
+                guard completion != .ignore else {
+                    return
+                }
+                defer {
+                    if case .applyAndStartNext(let nextRefreshID) = completion {
+                        self.startRefresh(nextRefreshID)
+                    }
+                }
+
+                switch result {
+                case .success(let dashboardState):
+                    guard self.shouldApply(dashboardState) else {
+                        return
+                    }
+                    let serviceSnapshot = ServiceDashboardSnapshot(dto: dashboardState.serviceState)
+                    let rows = dashboardState.volumeStates
+                        .filter(\.isExternal)
+                        .map(VolumeStatusRow.init(dto:))
+                        .sorted { lhs, rhs in
+                            if lhs.driveSortKey != rhs.driveSortKey {
+                                return lhs.driveSortKey.localizedStandardCompare(rhs.driveSortKey) == .orderedAscending
+                            }
+                            return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+                        }
+                    self.update(
+                        rows: rows,
+                        serviceHealth: serviceSnapshot.health,
+                        serviceMessage: serviceSnapshot.message,
+                        isLoading: serviceSnapshot.operation != .idle,
+                        operationMessage: serviceSnapshot.userFacingOperationMessage.isEmpty
+                            ? (rows.isEmpty ? "No external NTFS drives connected." : "")
+                            : serviceSnapshot.userFacingOperationMessage,
+                        operation: serviceSnapshot.operation,
+                        updatedAt: serviceSnapshot.updatedAt
+                    )
+                case .failure(let error):
+                    self.lastAppliedDaemonInstanceIdentifier = nil
+                    self.lastAppliedGeneration = nil
+                    self.update(
+                        rows: [],
+                        serviceHealth: .unavailable,
+                        serviceMessage: error.localizedDescription,
+                        isLoading: false,
+                        operationMessage: "",
+                        operation: .idle,
+                        updatedAt: Date()
+                    )
+                }
+
             }
         }
     }
@@ -177,7 +230,7 @@ final class VolumeStatusViewModel {
         xpcClient.scanNow { [weak self] result in
             let message = Self.operationMessage(prefix: "Rescan", result: result)
             Task { @MainActor [weak self] in
-                self?.update(operationMessage: message)
+                self?.update(isLoading: false, operationMessage: message)
                 self?.refresh()
             }
         }
@@ -196,7 +249,7 @@ final class VolumeStatusViewModel {
         xpcClient.repairVolume(stableIdentity: row.stableIdentity, action: row.primaryAction) { [weak self] result in
             let message = Self.operationMessage(prefix: "Fix", result: result)
             Task { @MainActor [weak self] in
-                self?.update(operationMessage: message)
+                self?.update(isLoading: false, operationMessage: message)
                 self?.refresh()
             }
         }
@@ -212,11 +265,11 @@ final class VolumeStatusViewModel {
     }
 
     func eject(row: VolumeStatusRow) {
-        update(isLoading: true, operationMessage: "Ejecting \(row.displayName)...")
+        update(isLoading: true, operationMessage: "Unmounting \(row.displayName)...")
         xpcClient.ejectVolume(stableIdentity: row.stableIdentity) { [weak self] result in
-            let message = Self.operationMessage(prefix: "Eject", result: result)
+            let message = Self.operationMessage(prefix: "Unmount", result: result)
             Task { @MainActor [weak self] in
-                self?.update(operationMessage: message)
+                self?.update(isLoading: false, operationMessage: message)
                 self?.refresh()
             }
         }
@@ -241,44 +294,19 @@ final class VolumeStatusViewModel {
         Self.guidanceMessage(for: row.primaryAction)
     }
 
-    private func refreshVolumes(serviceSnapshot: ServiceDashboardSnapshot) {
-        xpcClient.getVolumeStates { [weak self] result in
-            Task { @MainActor [weak self] in
-                switch result {
-                case .success(let dtos):
-                    let rows = dtos
-                        .filter(\.isExternal)
-                        .map(VolumeStatusRow.init(dto:))
-                        .sorted { lhs, rhs in
-                            if lhs.driveSortKey != rhs.driveSortKey {
-                                return lhs.driveSortKey.localizedStandardCompare(rhs.driveSortKey) == .orderedAscending
-                            }
-                            return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
-                        }
-                    self?.update(
-                        rows: rows,
-                        serviceHealth: serviceSnapshot.health,
-                        serviceMessage: serviceSnapshot.message,
-                        isLoading: serviceSnapshot.operation != .idle,
-                        operationMessage: serviceSnapshot.userFacingOperationMessage.isEmpty
-                            ? (rows.isEmpty ? "No external NTFS drives connected." : "")
-                            : serviceSnapshot.userFacingOperationMessage,
-                        operation: serviceSnapshot.operation,
-                        updatedAt: Date()
-                    )
-                case .failure(let error):
-                    self?.update(
-                        rows: [],
-                        serviceHealth: serviceSnapshot.health,
-                        serviceMessage: error.localizedDescription,
-                        isLoading: false,
-                        operationMessage: "No external NTFS drives connected.",
-                        operation: .idle,
-                        updatedAt: Date()
-                    )
-                }
-            }
+    private func shouldApply(_ dashboardState: DashboardStateDTO) -> Bool {
+        guard dashboardState.daemonInstanceIdentifier == lastAppliedDaemonInstanceIdentifier else {
+            lastAppliedDaemonInstanceIdentifier = dashboardState.daemonInstanceIdentifier
+            lastAppliedGeneration = dashboardState.generation
+            return true
         }
+
+        guard let lastAppliedGeneration, dashboardState.generation > lastAppliedGeneration else {
+            return false
+        }
+
+        self.lastAppliedGeneration = dashboardState.generation
+        return true
     }
 
     private func update(
@@ -305,7 +333,16 @@ final class VolumeStatusViewModel {
     private static func operationMessage(prefix: String, result: Result<OperationResultDTO, Error>) -> String {
         switch result {
         case .success(let dto):
-            return dto.message.isEmpty ? "\(prefix) requested." : dto.message
+            if dto.success {
+                return dto.message.isEmpty ? "\(prefix) requested." : dto.message
+            }
+            if dto.message.isEmpty {
+                return "\(prefix) failed."
+            }
+            if dto.message.localizedCaseInsensitiveContains("fail") {
+                return dto.message
+            }
+            return "\(prefix) failed: \(dto.message)"
         case .failure(let error):
             return "\(prefix) failed: \(error.localizedDescription)"
         }
@@ -351,6 +388,7 @@ private struct ServiceDashboardSnapshot: Sendable {
     let message: String
     let operation: ServiceOperationRaw
     let operationMessage: String
+    let updatedAt: Date
 
     var userFacingOperationMessage: String {
         switch operationMessage {
@@ -366,12 +404,6 @@ private struct ServiceDashboardSnapshot: Sendable {
         self.message = dto.lastError.isEmpty ? dto.lastWarning : dto.lastError
         self.operation = dto.operation
         self.operationMessage = dto.operationMessage
-    }
-
-    init(health: ServiceHealth, message: String) {
-        self.health = health
-        self.message = message
-        self.operation = .idle
-        self.operationMessage = ""
+        self.updatedAt = dto.updatedAt
     }
 }

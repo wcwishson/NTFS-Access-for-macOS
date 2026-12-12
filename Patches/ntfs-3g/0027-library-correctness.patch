@@ -1,0 +1,92 @@
+--- a/libntfs-3g/inode.c
++++ b/libntfs-3g/inode.c
+@@ -867,7 +867,7 @@
+ 			ntfs_log_perror("Index lookup failed, inode %lld",
+ 					(long long)index_ni->mft_no);
+ 			ntfs_index_ctx_put(ictx);
+-			if (ni != index_ni && ntfs_inode_close(index_ni) && !err)
++			if (ni != index_ni && !dir_ni && ntfs_inode_close(index_ni) && !err)
+ 				err = errno;
+ 			continue;
+ 		}
+--- a/libntfs-3g/index.c
++++ b/libntfs-3g/index.c
+@@ -90,6 +90,9 @@
+ 	ret = ntfs_attr_mst_pwrite(icx->ia_na, ntfs_ib_vcn_to_pos(icx, vcn),
+ 				   1, icx->block_size, ib);
+ 	if (ret != 1) {
++		/* A short write does not define errno, but is not success. */
++		if (ret >= 0)
++			errno = EIO;
+ 		ntfs_log_perror("Failed to write index block %lld, inode %llu",
+ 			(long long)vcn, (unsigned long long)icx->ni->mft_no);
+ 		return STATUS_ERROR;
+@@ -2192,4 +2195,3 @@
+ 	return (next);
+ }
+ 
+-
+--- a/libntfs-3g/runlist.c
++++ b/libntfs-3g/runlist.c
+@@ -48,6 +48,7 @@
+ #include "device.h"
+ #include "logging.h"
+ #include "misc.h"
++#include <limits.h>
+ 
+ /**
+  * ntfs_rl_mm - runlist memmove
+@@ -856,10 +857,10 @@
+ 		 */
+ 		b = *buf & 0xf;
+ 		if (b) {
+-			if (buf + b > attr_end)
++			if (b > sizeof(deltaxcn) || b >= attr_end - buf)
+ 				goto io_error;
+ 			for (deltaxcn = (s8)buf[b--]; b; b--)
+-				deltaxcn = (deltaxcn << 8) + buf[b];
++				deltaxcn = (s64)(((u64)deltaxcn << 8) | buf[b]);
+ 		} else { /* The length entry is compulsory. */
+ 			ntfs_log_debug("Missing length entry in mapping pairs "
+ 					"array.\n");
+@@ -879,6 +880,8 @@
+ 		 */
+ 		rl[rlpos].length = deltaxcn;
+ 		/* Increment the current vcn by the current run length. */
++		if (deltaxcn > LLONG_MAX - vcn)
++			goto io_error;
+ 		vcn += deltaxcn;
+ 		/*
+ 		 * There might be no lcn change at all, as is the case for
+@@ -891,11 +894,14 @@
+ 			/* Get the lcn change which really can be negative. */
+ 			u8 b2 = *buf & 0xf;
+ 			b = b2 + ((*buf >> 4) & 0xf);
+-			if (buf + b > attr_end)
++			if ((b - b2) > sizeof(deltaxcn) || b >= attr_end - buf)
+ 				goto io_error;
+ 			for (deltaxcn = (s8)buf[b--]; b > b2; b--)
+-				deltaxcn = (deltaxcn << 8) + buf[b];
++				deltaxcn = (s64)(((u64)deltaxcn << 8) | buf[b]);
+ 			/* Change the current lcn to it's new value. */
++			if ((deltaxcn > 0 && lcn > LLONG_MAX - deltaxcn)
++			    || (deltaxcn < 0 && lcn < LLONG_MIN - deltaxcn))
++				goto io_error;
+ 			lcn += deltaxcn;
+ #ifdef DEBUG
+ 			/*
+@@ -958,6 +964,9 @@
+ 	if (!attr->lowest_vcn) {
+ 		VCN num_clusters;
+ 
++		if (sle64_to_cpu(attr->allocated_size) < 0
++		    || sle64_to_cpu(attr->allocated_size) > LLONG_MAX - vol->cluster_size + 1)
++			goto io_error;
+ 		num_clusters = ((sle64_to_cpu(attr->allocated_size) +
+ 				vol->cluster_size - 1) >>
+ 				vol->cluster_size_bits);
+@@ -2188,4 +2197,3 @@
+ }
+ 
+ #endif
+-

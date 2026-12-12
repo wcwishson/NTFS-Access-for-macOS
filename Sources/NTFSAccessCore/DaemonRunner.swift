@@ -1,40 +1,64 @@
 import Darwin
 import DiskArbitration
 import Foundation
+import NTFSAccessShared
 
 public final class DaemonRunner: @unchecked Sendable {
     private let orchestrator: NTFSOrchestrator
     private let stateStore: DaemonStateStore
     private let configuration: DaemonConfiguration
+    private let diskWatcherInstaller: (() -> Bool)?
     private let scanQueue = DispatchQueue(label: "com.ntfsaccess.mountd.scan")
     private let scanQueueKey = DispatchSpecificKey<Void>()
     private let requestLock = NSLock()
 
-    private var scanTimer: DispatchSourceTimer?
     private var signalIntSource: DispatchSourceSignal?
     private var signalTermSource: DispatchSourceSignal?
     private var diskSession: DASession?
-    private var scanInProgress = false
     private var scanWorkScheduled = false
     private var scanQueued = false
+    private var scanQueuedAtNanoseconds: UInt64?
+    private var diskEventRequiresInvalidation = false
+    private var initialScanPending = false
+    private var periodicScanningEnabled = false
+    private var periodicScanGeneration: UInt64 = 0
+    private var diskWatcherNeedsRetry = false
+    private var targetedScansScheduled: Set<String> = []
+    private var scanIdleWaiters: [DispatchSemaphore] = []
+
+    private static let targetedScanCoalescingDelay: TimeInterval = 0.1
+    static let coalescedScanDebounceDelay: TimeInterval = 0.1
+    static let unavailableDiskWatcherScanInterval: TimeInterval = 3
 
     public init(
         orchestrator: NTFSOrchestrator,
         stateStore: DaemonStateStore,
-        configuration: DaemonConfiguration = DaemonConfiguration()
+        configuration: DaemonConfiguration = DaemonConfiguration(),
+        diskWatcherInstaller: (() -> Bool)? = nil
     ) {
         self.orchestrator = orchestrator
         self.stateStore = stateStore
         self.configuration = configuration
+        self.diskWatcherInstaller = diskWatcherInstaller
         self.scanQueue.setSpecific(key: scanQueueKey, value: ())
     }
 
     public func start() {
         installSignalHandlers()
         installDiskWatcher()
-        installPeriodicScan()
-        triggerScan(reason: "startup")
+        startScanLoop()
         Log.info("mountd started")
+    }
+
+    func startScanLoop() {
+        enablePeriodicScanning()
+        requestLock.lock()
+        initialScanPending = true
+        requestLock.unlock()
+
+        scanQueue.asyncAfter(deadline: .now() + Self.coalescedScanDebounceDelay) { [weak self] in
+            self?.runPendingInitialScan()
+        }
     }
 
     public func triggerScan(reason: String) {
@@ -52,19 +76,45 @@ public final class DaemonRunner: @unchecked Sendable {
     }
 
     public func scanNowBlocking(reason: String) {
-        guard scheduleScan(reason: reason) else {
-            syncWithScanQueue()
+        if DispatchQueue.getSpecific(key: scanQueueKey) != nil {
+            if scheduleScan(reason: reason) {
+                runCoalescedScans(initialReason: reason)
+            }
             return
         }
 
-        scanQueue.sync { [weak self] in
-            self?.runCoalescedScans(initialReason: reason)
+        let waiter = DispatchSemaphore(value: 0)
+        requestLock.lock()
+        scanIdleWaiters.append(waiter)
+        let shouldStartScan = scheduleScanLocked(reason: reason)
+        requestLock.unlock()
+
+        if shouldStartScan {
+            scanQueue.async { [weak self] in
+                self?.runCoalescedScans(initialReason: reason)
+            }
         }
+        waiter.wait()
     }
 
     public func scanVolume(stableIdentity: String, reason: String) {
-        scanQueue.async { [weak self] in
-            self?.runTargetedScan(stableIdentity: stableIdentity, reason: reason)
+        requestLock.lock()
+        guard targetedScansScheduled.insert(stableIdentity).inserted else {
+            requestLock.unlock()
+            return
+        }
+        requestLock.unlock()
+
+        scanQueue.asyncAfter(deadline: .now() + Self.targetedScanCoalescingDelay) { [weak self] in
+            guard let self else {
+                return
+            }
+            defer {
+                self.requestLock.lock()
+                self.targetedScansScheduled.remove(stableIdentity)
+                self.requestLock.unlock()
+            }
+            self.runTargetedScan(stableIdentity: stableIdentity, reason: reason)
         }
     }
 
@@ -79,137 +129,297 @@ public final class DaemonRunner: @unchecked Sendable {
         }
     }
 
-    public func repairVolumeBlocking(stableIdentity: String, reason: String) {
+    @discardableResult
+    public func repairVolumeBlocking(stableIdentity: String, reason: String) -> ReconcileResult {
         if DispatchQueue.getSpecific(key: scanQueueKey) != nil {
-            runTargetedRepair(stableIdentity: stableIdentity, reason: reason)
-            return
+            return runTargetedRepair(stableIdentity: stableIdentity, reason: reason)
         }
 
-        scanQueue.sync { [weak self] in
-            self?.runTargetedRepair(stableIdentity: stableIdentity, reason: reason)
+        return scanQueue.sync {
+            runTargetedRepair(stableIdentity: stableIdentity, reason: reason)
         }
     }
 
-    public func ejectVolumeBlocking(stableIdentity: String) {
+    @discardableResult
+    public func ejectVolumeBlocking(stableIdentity: String) -> ReconcileResult {
         if DispatchQueue.getSpecific(key: scanQueueKey) != nil {
-            runEjectVolume(stableIdentity: stableIdentity)
-            return
+            return runEjectVolume(stableIdentity: stableIdentity)
         }
 
-        scanQueue.sync { [weak self] in
-            self?.runEjectVolume(stableIdentity: stableIdentity)
+        return scanQueue.sync {
+            runEjectVolume(stableIdentity: stableIdentity)
         }
     }
 
     private func scheduleScan(reason: String) -> Bool {
         requestLock.lock()
         defer { requestLock.unlock() }
+        return scheduleScanLocked(reason: reason)
+    }
 
+    private func scheduleScanLocked(reason: String) -> Bool {
+        initialScanPending = false
+        periodicScanGeneration &+= 1
+        if reason == "disk appeared" || reason == "disk disappeared" || reason == "disk changed" {
+            diskEventRequiresInvalidation = true
+        }
         if scanWorkScheduled {
             scanQueued = true
+            if scanQueuedAtNanoseconds == nil {
+                scanQueuedAtNanoseconds = DispatchTime.now().uptimeNanoseconds
+            }
             Log.info("Coalescing scan request while busy: \(reason)")
             return false
         }
 
         scanWorkScheduled = true
+        scanQueuedAtNanoseconds = DispatchTime.now().uptimeNanoseconds
         return true
     }
 
-    private func syncWithScanQueue() {
-        if DispatchQueue.getSpecific(key: scanQueueKey) != nil {
-            return
-        }
-        scanQueue.sync {}
-    }
-
-    private func runCoalescedScans(initialReason: String) {
-        var reason = initialReason
-        while true {
-            runScan(reason: reason)
-
-            requestLock.lock()
-            if scanQueued {
-                scanQueued = false
-                requestLock.unlock()
-                reason = "coalesced"
-                continue
-            }
-            scanWorkScheduled = false
+    private func runPendingInitialScan() {
+        requestLock.lock()
+        guard initialScanPending else {
             requestLock.unlock()
             return
         }
+        let shouldStartScan = scheduleScanLocked(reason: "startup")
+        requestLock.unlock()
+
+        if shouldStartScan {
+            runCoalescedScans(initialReason: "startup")
+        }
     }
 
-    private func runScan(reason: String) {
-        scanInProgress = true
-        stateStore.beginOperation(.scanning, message: reason)
-        defer {
-            scanInProgress = false
-            stateStore.finishOperation()
-        }
+    private func runCoalescedScans(initialReason: String) {
+        runScan(reason: initialReason, queueWaitNanoseconds: takeScanQueueWait())
 
-        Log.info("Running scan: \(reason)")
-        let result = orchestrator.reconcile()
-        stateStore.update(from: result)
+        requestLock.lock()
+        if scanQueued {
+            scanQueued = false
+            requestLock.unlock()
+            // Let a Disk Arbitration burst settle before repeating the full
+            // inventory scan. The first event is still handled immediately.
+            scanQueue.asyncAfter(deadline: .now() + Self.coalescedScanDebounceDelay) { [weak self] in
+                self?.runCoalescedScans(initialReason: "coalesced")
+            }
+            return
+        }
+        scanWorkScheduled = false
+        let waiters = scanIdleWaiters
+        scanIdleWaiters.removeAll(keepingCapacity: true)
+        requestLock.unlock()
+        waiters.forEach { $0.signal() }
+        schedulePeriodicScanAfterIdleInterval()
+    }
+
+    private func takeScanQueueWait() -> UInt64? {
+        requestLock.lock()
+        defer { requestLock.unlock() }
+        guard let queuedAt = scanQueuedAtNanoseconds else {
+            return nil
+        }
+        scanQueuedAtNanoseconds = nil
+        return DispatchTime.now().uptimeNanoseconds &- queuedAt
+    }
+
+    private func takeDiskEventInvalidation() -> Bool {
+        requestLock.lock()
+        defer { requestLock.unlock() }
+        let required = diskEventRequiresInvalidation
+        diskEventRequiresInvalidation = false
+        return required
+    }
+
+    private func runScan(reason: String, queueWaitNanoseconds: UInt64?) {
+        runOperation("scan", reason: reason, stage: "orchestrator.reconcile",
+                     progress: reason == "interval" ? nil : .scanning, queueWait: queueWaitNanoseconds,
+                     prepare: {
+            Log.info("Running scan: \(reason)")
+            if takeDiskEventInvalidation() {
+                orchestrator.invalidateWriteProbeCache()
+            }
+        }) {
+            orchestrator.reconcile()
+        }
     }
 
     private func runTargetedScan(stableIdentity: String, reason: String) {
-        scanInProgress = true
-        stateStore.beginOperation(.scanning, message: "\(reason): \(stableIdentity)")
+        runOperation("targeted_scan", reason: reason, stage: "orchestrator.reconcile_known_volume",
+                     progress: .scanning, target: stableIdentity, prepare: {
+            Log.info("Running targeted scan for \(stableIdentity): \(reason)")
+        }) {
+            orchestrator.reconcileKnownVolume(stableIdentity: stableIdentity)
+        }
+    }
+
+    private func runTargetedRepair(stableIdentity: String, reason: String) -> ReconcileResult {
+        runOperation("repair", reason: reason, stage: "orchestrator.repair_reconcile",
+                     progress: .repairing, target: stableIdentity, prepare: {
+            Log.info("Repairing volume \(stableIdentity): \(reason)")
+            orchestrator.resetRetryState(for: stableIdentity)
+        }) {
+            orchestrator.reconcileKnownVolume(stableIdentity: stableIdentity)
+        }
+    }
+
+    private func runEjectVolume(stableIdentity: String) -> ReconcileResult {
+        runOperation("eject", reason: "eject", stage: "orchestrator.eject",
+                     progress: .repairing, target: stableIdentity, prepare: {
+            Log.info("Ejecting volume \(stableIdentity)")
+        }) {
+            orchestrator.ejectVolume(stableIdentity: stableIdentity)
+        }
+    }
+
+    @discardableResult
+    private func runOperation(
+        _ operation: String, reason: String, stage: String, progress: ServiceOperationRaw?,
+        target: String? = nil, queueWait: UInt64? = nil,
+        prepare: () -> Void, reconcile: () -> ReconcileResult
+    ) -> ReconcileResult {
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        let commandMetricsBefore = Shell.runtimeMetrics.snapshot()
+        if let progress {
+            stateStore.beginOperation(progress, message: target.map { "\(reason): \($0)" } ?? reason)
+        }
         defer {
-            scanInProgress = false
-            stateStore.finishOperation()
+            if progress != nil { stateStore.finishOperation() }
+            // Global scans rearm the timer only after the entire coalesced batch.
+            if target != nil { schedulePeriodicScanAfterIdleInterval() }
         }
 
-        Log.info("Running targeted scan for \(stableIdentity): \(reason)")
-        let result = orchestrator.reconcileKnownVolume(stableIdentity: stableIdentity)
+        prepare()
+        let reconcileStartedAt = DispatchTime.now().uptimeNanoseconds
+        let result = reconcile()
+        let reconcileDuration = DispatchTime.now().uptimeNanoseconds &- reconcileStartedAt
+        Shell.runtimeMetrics.recordStage(identifier: stage, durationNanoseconds: reconcileDuration)
+        let stateUpdateStartedAt = DispatchTime.now().uptimeNanoseconds
         stateStore.update(from: result)
+        let stateUpdateDuration = DispatchTime.now().uptimeNanoseconds &- stateUpdateStartedAt
+        Shell.runtimeMetrics.recordStage(identifier: "state_store.update", durationNanoseconds: stateUpdateDuration)
+        logOperationMetrics(
+            operation: operation,
+            reason: reason,
+            elapsedNanoseconds: DispatchTime.now().uptimeNanoseconds &- startedAt,
+            queueWaitNanoseconds: queueWait,
+            reconcileDurationNanoseconds: reconcileDuration,
+            stateUpdateDurationNanoseconds: stateUpdateDuration,
+            commandMetrics: Shell.runtimeMetrics.snapshot().delta(from: commandMetricsBefore),
+            volumeCount: result.volumes.count,
+            health: result.health
+        )
+        return result
     }
 
-    private func runTargetedRepair(stableIdentity: String, reason: String) {
-        scanInProgress = true
-        stateStore.beginOperation(.repairing, message: "\(reason): \(stableIdentity)")
-        defer {
-            scanInProgress = false
-            stateStore.finishOperation()
+    private func logOperationMetrics(
+        operation: String,
+        reason: String,
+        elapsedNanoseconds: UInt64,
+        queueWaitNanoseconds: UInt64?,
+        reconcileDurationNanoseconds: UInt64,
+        stateUpdateDurationNanoseconds: UInt64,
+        commandMetrics: RuntimeMetricsSnapshot,
+        volumeCount: Int,
+        health: ServiceHealth
+    ) {
+        let queueWaitMetric = queueWaitNanoseconds.map { " queue_wait_ms=\($0 / 1_000_000)" } ?? ""
+        let timing = "duration_ms=\(elapsedNanoseconds / 1_000_000)\(queueWaitMetric) "
+            + "reconcile_ms=\(reconcileDurationNanoseconds / 1_000_000) state_update_ms=\(stateUpdateDurationNanoseconds / 1_000_000)"
+        let commands = "commands=\(commandMetrics.commandCount) command_ms=\(commandMetrics.commandDurationNanoseconds / 1_000_000) "
+            + "command_samples=\(commandMetrics.commandSampleCount) command_p50_ms=\(commandMetrics.commandPercentileNanoseconds(0.50) / 1_000_000) "
+            + "command_p95_ms=\(commandMetrics.commandPercentileNanoseconds(0.95) / 1_000_000) command_p99_ms=\(commandMetrics.commandPercentileNanoseconds(0.99) / 1_000_000)"
+        let stages = commandMetrics.stageCountsByIdentifier.keys.sorted().map { identifier in
+            let count = commandMetrics.stageCountsByIdentifier[identifier, default: 0]
+            let duration = commandMetrics.stageDurationNanosecondsByIdentifier[identifier, default: 0] / 1_000_000
+            let maximum = commandMetrics.maximumStageDurationNanosecondsByIdentifier[identifier, default: 0] / 1_000_000
+            return "\(identifier):\(count)/\(duration)/\(maximum)"
+        }.joined(separator: ",")
+        let stageMetric = stages.isEmpty ? "" : " stages=count/duration_ms/max_ms:\(stages)"
+        let message = "scan_metrics operation=\(operation) reason=\(reason) \(timing) \(commands)\(stageMetric) volumes=\(volumeCount) health=\(health.rawValue)"
+        Log.info(message)
+    }
+
+    private func enablePeriodicScanning() {
+        requestLock.lock()
+        periodicScanningEnabled = true
+        periodicScanGeneration &+= 1
+        requestLock.unlock()
+    }
+
+    private func schedulePeriodicScanAfterIdleInterval() {
+        let generation: UInt64
+        let interval: TimeInterval
+
+        requestLock.lock()
+        guard periodicScanningEnabled, !scanWorkScheduled else {
+            requestLock.unlock()
+            return
         }
+        periodicScanGeneration &+= 1
+        generation = periodicScanGeneration
+        interval = diskWatcherNeedsRetry
+            ? min(configuration.scanIntervalSeconds, Self.unavailableDiskWatcherScanInterval)
+            : configuration.scanIntervalSeconds
+        requestLock.unlock()
 
-        Log.info("Repairing volume \(stableIdentity): \(reason)")
-        orchestrator.resetRetryState(for: stableIdentity)
-        let result = orchestrator.reconcileKnownVolume(stableIdentity: stableIdentity)
-        stateStore.update(from: result)
-    }
-
-    private func runEjectVolume(stableIdentity: String) {
-        scanInProgress = true
-        stateStore.beginOperation(.repairing, message: "eject: \(stableIdentity)")
-        defer {
-            scanInProgress = false
-            stateStore.finishOperation()
+        scanQueue.asyncAfter(deadline: .now() + interval) { [weak self] in
+            self?.runPeriodicScanIfCurrent(generation: generation)
         }
-
-        Log.info("Ejecting volume \(stableIdentity)")
-        let result = orchestrator.ejectVolume(stableIdentity: stableIdentity)
-        stateStore.update(from: result)
     }
 
-    private func installPeriodicScan() {
-        let timer = DispatchSource.makeTimerSource(queue: scanQueue)
-        timer.schedule(deadline: .now() + configuration.scanIntervalSeconds, repeating: configuration.scanIntervalSeconds)
-        timer.setEventHandler { [weak self] in
-            self?.triggerScan(reason: "interval")
+    private func runPeriodicScanIfCurrent(generation: UInt64) {
+        requestLock.lock()
+        guard periodicScanningEnabled,
+              periodicScanGeneration == generation,
+              !scanWorkScheduled else {
+            requestLock.unlock()
+            return
         }
-        timer.resume()
-        scanTimer = timer
+        periodicScanGeneration &+= 1
+        scanWorkScheduled = true
+        requestLock.unlock()
+
+        retryDiskWatcherIfNeeded()
+        runCoalescedScans(initialReason: "interval")
     }
 
-    private func installDiskWatcher() {
+    var periodicScanIntervalSeconds: TimeInterval {
+        requestLock.lock()
+        defer { requestLock.unlock() }
+        return diskWatcherNeedsRetry
+            ? min(configuration.scanIntervalSeconds, Self.unavailableDiskWatcherScanInterval)
+            : configuration.scanIntervalSeconds
+    }
+
+    func retryDiskWatcherIfNeeded() {
+        requestLock.lock()
+        let retry = diskWatcherNeedsRetry
+        requestLock.unlock()
+        if retry {
+            installDiskWatcher()
+        }
+    }
+
+    private func recordDiskWatcherInstallation(_ installed: Bool) {
+        requestLock.lock()
+        diskWatcherNeedsRetry = !installed
+        requestLock.unlock()
+    }
+
+    func installDiskWatcher() {
+        if let diskWatcherInstaller {
+            recordDiskWatcherInstallation(diskWatcherInstaller())
+            return
+        }
         guard let session = DASessionCreate(kCFAllocatorDefault) else {
-            Log.warning("Disk Arbitration session not available; continuing with periodic scans")
+            recordDiskWatcherInstallation(false)
+            Log.warning("Disk Arbitration session not available; retrying with short periodic scans")
             return
         }
 
         diskSession = session
+        recordDiskWatcherInstallation(true)
 
         let context = Unmanaged.passUnretained(self).toOpaque()
         DARegisterDiskAppearedCallback(session, nil, daemonDiskAppearedCallback, context)
@@ -219,15 +429,27 @@ public final class DaemonRunner: @unchecked Sendable {
     }
 
     func handleDiskAppeared() {
-        triggerScan(reason: "disk appeared")
+        handleDiskEvent(reason: "disk appeared")
     }
 
     func handleDiskDisappeared() {
-        triggerScan(reason: "disk disappeared")
+        handleDiskEvent(reason: "disk disappeared")
     }
 
     func handleDiskDescriptionChanged() {
-        triggerScan(reason: "disk changed")
+        handleDiskEvent(reason: "disk changed")
+    }
+
+    private func handleDiskEvent(reason: String) {
+        requestLock.lock()
+        if initialScanPending {
+            diskEventRequiresInvalidation = true
+            requestLock.unlock()
+            return
+        }
+        requestLock.unlock()
+
+        triggerScan(reason: reason)
     }
 
     private func installSignalHandlers() {

@@ -6,7 +6,7 @@ It installs a menu bar app, a background mount service, and a Disk Utility forma
 
 ## Download
 
-Download `NTFSAccess-installer.pkg` from the latest GitHub Release.
+Download `NTFSAccess-installer.pkg` from the [latest GitHub release](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/latest).
 
 The app bundle inside the package is ad-hoc signed. The installer package is unsigned and not notarized because the project does not yet use an Apple Developer ID. macOS may show security or privacy prompts during installation.
 
@@ -24,22 +24,22 @@ NTFS Access relies on macFUSE because macOS does not provide a public built-in w
 
 1. Install macFUSE from [macfuse.github.io](https://macfuse.github.io) and approve it if macOS asks.
 2. Download `NTFSAccess-installer.pkg` from Releases.
-3. Open the package and finish the installer.
+3. Before upgrading, eject your NTFS drives. Open the package in Finder and follow the installer.
 4. Open System Settings -> Privacy & Security -> Full Disk Access.
 5. Enable Full Disk Access for `NTFS Access.app`.
-6. Unplug and replug the NTFS drive, or click `Fix` in the NTFS Access dashboard.
+6. Reconnect the drive or click `Fix` in the NTFS Access dashboard. Check for read/write access before saving files.
 
 ## Use
 
 - Plug in an NTFS drive and wait a few seconds.
 - Click the NTFS Access menu bar icon to open the `NTFS Drives` dashboard.
 - Use `Start with this Mac` to choose whether NTFS Access opens automatically when you log in.
-- Use `Start minimized` to choose whether the dashboard stays hidden at login until you click the menu bar icon.
+- Turn on `Start minimized` to hide the dashboard at login and keep the menu bar icon available. This also enables `Start with this Mac`. Turning off `Start with this Mac` clears both settings.
 - Use Finder normally when a partition is shown as read/write.
 - Click `Fix` on a non-green partition after granting Full Disk Access or reconnecting a drive.
 - Click `Eject` before unplugging a partition.
 
-Disk Utility can erase a test drive or partition as `Windows NT File System (NTFS Access)`. Apple's Disk Utility may still disable live plus/minus partition controls on some NTFS disks; NTFS Access cannot force Apple's UI to offer live NTFS resizing.
+Disk Utility can erase a test drive or partition as `Windows NT File System (NTFS Access)`. NTFS Access cannot resize partitions in Disk Utility. Its command-line partition tool supports previews only.
 
 ## Safety
 
@@ -65,21 +65,19 @@ Disk Utility can erase a test drive or partition as `Windows NT File System (NTF
 ```bash
 ntfsaccessctl doctor
 ntfsaccessctl status
-ntfsaccessctl list-volumes --verbose
-ntfsaccessctl scan-now
+ntfsaccessctl list-volumes
+ntfsaccessctl scan-now --wait
 ```
 
-For a non-green partition shown by `list-volumes --verbose`, use:
+To retry mounting a partition, check its current device identifier with `ntfsaccessctl list-volumes` and substitute it for `diskXsY` below.
 
 ```bash
-sudo ntfsaccessctl repair-volume /dev/diskXsY
+ntfsaccessctl repair-volume --device diskXsY
 ```
-
-Replace `/dev/diskXsY` with the partition identifier from the dashboard or CLI.
 
 ## Build From Source
 
-Source builds require Swift Package Manager, macFUSE, and the managed NTFS toolchain:
+Source builds require Swift 6.2 or later, macFUSE, and the managed NTFS toolchain.
 
 ```bash
 ./scripts/bootstrap_ntfs_toolchain.sh --install-build-deps
@@ -87,7 +85,7 @@ sudo ./scripts/bootstrap_ntfs_toolchain.sh
 ./scripts/package_pkg.sh
 ```
 
-The installer is written to:
+The installer appears at the following path.
 
 ```text
 dist/NTFSAccess-installer.pkg

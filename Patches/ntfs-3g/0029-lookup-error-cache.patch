@@ -1,0 +1,35 @@
+--- a/libntfs-3g/dir.c
++++ b/libntfs-3g/dir.c
+@@ -571,11 +571,15 @@
+ 				if (uname_len >= 0) {
+ 					inum = ntfs_inode_lookup_by_name(dir_ni,
+ 							uname, uname_len);
++					int lookup_errno = errno;
+ 					item.inum = inum;
+-				/* enter into cache, even if not found */
+-					ntfs_enter_cache(dir_ni->vol->lookup_cache,
++					/* Cache only successful lookups and genuine misses. */
++					if (inum != (u64)-1 || lookup_errno == ENOENT)
++						ntfs_enter_cache(dir_ni->vol->lookup_cache,
+ 							GENERIC(&item),
+ 							lookup_cache_compare);
++					if (inum == (u64)-1)
++						errno = lookup_errno;
+ 					free(uname);
+ 				} else
+ 					inum = (s64)-1;
+@@ -584,12 +588,13 @@
+ #endif
+ 			{
+ 				/* Generate unicode name. */
+-			uname_len = ntfs_mbstoucs(cached_name, &uname);
++			uname_len = ntfs_mbstoucs(name, &uname);
+ 			if (uname_len >= 0)
+ 				inum = ntfs_inode_lookup_by_name(dir_ni,
+ 						uname, uname_len);
+ 			else
+ 				inum = (s64)-1;
++			free(uname);
+ 		}
+ 		if (cached_name)
+ 			free(cached_name);
