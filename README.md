@@ -1,12 +1,12 @@
 # NTFS Access for macOS
 
-NTFS Access is a macOS utility for using external NTFS drives in Finder with read and write access.
+Read and write files on a Windows NTFS drive directly in Finder. NTFS Access lets you copy files back to a supported drive without reformatting it. Open the menu bar dashboard to check which partitions are writable or to eject the drive.
 
-It installs a menu bar app, a background mount service, and a Disk Utility formatter entry named `Windows NT File System (NTFS Access)`. The dashboard groups NTFS partitions by physical drive and shows whether each partition is mounted read/write, in read-only fallback, failed, or ejected.
+**[Download the free installer](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/latest)** · Apple silicon · macOS 13 or later · Requires [macFUSE](https://macfuse.github.io)
 
-## Download
+Choose **`NTFSAccess-installer.pkg`**. Review the [requirements](#requirements) before installing. If Windows left the drive hibernated or marked it as unsafe, NTFS Access keeps it read-only.
 
-Download `NTFSAccess-installer.pkg` from the [latest GitHub release](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/latest).
+Using a Mac drive on a Windows PC instead? See [APFS Access for Windows](https://github.com/wcwishson/APFS-Access-For-Windows).
 
 The app bundle inside the package is ad-hoc signed. The installer package is unsigned and not notarized because the project does not yet use an Apple Developer ID. macOS may show security or privacy prompts during installation.
 
