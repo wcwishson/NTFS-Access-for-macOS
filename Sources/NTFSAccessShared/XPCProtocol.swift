@@ -15,6 +15,7 @@ public protocol NTFSAccessXPCProtocol {
     func retryMountsBlocking(_ reply: @escaping (OperationResultDTO) -> Void)
     func repairVolume(stableIdentity: String, actionRawValue: String, reply: @escaping (OperationResultDTO) -> Void)
     func ejectVolume(stableIdentity: String, reply: @escaping (OperationResultDTO) -> Void)
+    func ejectDrive(stableIdentity: String, token: String, reply: @escaping (OperationResultDTO) -> Void)
     func setNotificationsEnabled(_ enabled: Bool, reply: @escaping (OperationResultDTO) -> Void)
     func setDurabilityMode(_ modeRawValue: String, reply: @escaping (OperationResultDTO) -> Void)
 }
@@ -56,6 +57,7 @@ public enum XPCInterfaceFactory {
             #selector(NTFSAccessXPCProtocol.retryMountsBlocking(_:)),
             #selector(NTFSAccessXPCProtocol.repairVolume(stableIdentity:actionRawValue:reply:)),
             #selector(NTFSAccessXPCProtocol.ejectVolume(stableIdentity:reply:)),
+            #selector(NTFSAccessXPCProtocol.ejectDrive(stableIdentity:token:reply:)),
             #selector(NTFSAccessXPCProtocol.setNotificationsEnabled(_:reply:)),
             #selector(NTFSAccessXPCProtocol.setDurabilityMode(_:reply:))
         ]

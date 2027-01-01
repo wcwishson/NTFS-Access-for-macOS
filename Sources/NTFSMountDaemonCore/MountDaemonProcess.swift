@@ -143,13 +143,23 @@ public final class MountdXPCService: NSObject, NSXPCListenerDelegate, NTFSAccess
         }
         let succeeded = result.lastError.isEmpty && target?.mode == .unmounted
         let message = succeeded
-            ? "unmounted"
+            ? "Partition ejected."
             : operationFailureMessage(
                 result: result,
                 targetReason: target?.reason,
-                fallback: "Unmount did not leave the volume unmounted."
+                fallback: "Could not confirm that the partition was ejected."
             )
         reply(OperationResultDTO(success: succeeded, message: message))
+    }
+
+    public func ejectDrive(stableIdentity: String, token: String, reply: @escaping (OperationResultDTO) -> Void) {
+        ejectDrive(stableIdentity: stableIdentity, token: token, client: directClientIdentityProvider(), reply: reply)
+    }
+
+    func ejectDrive(stableIdentity: String, token: String, client: XPCClientIdentity,
+                    reply: @escaping (OperationResultDTO) -> Void) {
+        guard authorize(.ejectDrive, client: client, reply: reply) else { return }
+        reply(runner.ejectDriveBlocking(stableIdentity: stableIdentity, token: token))
     }
 
     public func repairVolume(
@@ -361,6 +371,10 @@ final class MountdXPCSession: NSObject, NTFSAccessXPCProtocol {
         service.ejectVolume(stableIdentity: stableIdentity, client: identity, reply: reply)
     }
 
+    func ejectDrive(stableIdentity: String, token: String, reply: @escaping (OperationResultDTO) -> Void) {
+        service.ejectDrive(stableIdentity: stableIdentity, token: token, client: identity, reply: reply)
+    }
+
     func repairVolume(
         stableIdentity: String,
         actionRawValue: String,
@@ -394,6 +408,7 @@ enum XPCMutation: String, CaseIterable {
     case retryMountsBlocking
     case repairVolume
     case ejectVolume
+    case ejectDrive
     case setNotificationsEnabled
     case setDurabilityMode
 
@@ -405,7 +420,7 @@ enum XPCMutation: String, CaseIterable {
         switch self {
         case .scanNow, .scanNowBlocking:
             return "scan"
-        case .retryMounts, .retryMountsBlocking, .repairVolume, .ejectVolume:
+        case .retryMounts, .retryMountsBlocking, .repairVolume, .ejectVolume, .ejectDrive:
             return "retry"
         case .setNotificationsEnabled, .setDurabilityMode:
             return nil

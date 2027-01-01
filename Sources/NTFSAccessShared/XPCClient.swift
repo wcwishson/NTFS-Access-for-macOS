@@ -133,6 +133,15 @@ public final class XPCClient {
         }
     }
 
+    public func ejectDrive(stableIdentity: String, token: String,
+                           completion: @escaping (Result<OperationResultDTO, Error>) -> Void) {
+        guard let proxy = proxy(completion: completion) else {
+            completion(.failure(XPCClientError.proxyUnavailable))
+            return
+        }
+        proxy.ejectDrive(stableIdentity: stableIdentity, token: token) { completion(.success($0)) }
+    }
+
     public func setNotificationsEnabled(_ enabled: Bool, completion: @escaping (Result<OperationResultDTO, Error>) -> Void) {
         guard let proxy = proxy(completion: completion) else {
             completion(.failure(XPCClientError.proxyUnavailable))
@@ -200,6 +209,13 @@ public final class XPCClient {
     ) throws -> OperationResultDTO {
         try sync(timeout: timeout) { completion in
             ejectVolume(stableIdentity: stableIdentity, completion: completion)
+        }
+    }
+
+    public func ejectDriveSync(stableIdentity: String, token: String,
+                               timeout: TimeInterval = 360) throws -> OperationResultDTO {
+        try sync(timeout: timeout) { completion in
+            ejectDrive(stableIdentity: stableIdentity, token: token, completion: completion)
         }
     }
 

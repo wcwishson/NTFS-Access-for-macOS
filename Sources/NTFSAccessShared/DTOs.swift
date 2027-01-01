@@ -24,13 +24,14 @@ public final class OperationResultDTO: NSObject, NSSecureCoding {
 }
 
 @objcMembers
-public final class VolumeStateDTO: NSObject, NSSecureCoding {
+public final class VolumeStateDTO: NSObject, NSSecureCoding, Encodable {
     public static let supportsSecureCoding: Bool = true
 
     public let deviceIdentifier: String
     public let stableIdentity: String
     public let parentWholeDisk: String
     public let parentWholeDiskName: String
+    public let driveEjectToken: String
     public let volumeName: String
     public let mountPoint: String
     public let isExternal: Bool
@@ -74,7 +75,8 @@ public final class VolumeStateDTO: NSObject, NSSecureCoding {
         statusColor: VolumeStatusColorRaw? = nil,
         primaryAction: VolumeRecoveryActionRaw? = nil,
         isActionable: Bool? = nil,
-        lastCheckedAt: Date? = nil
+        lastCheckedAt: Date? = nil,
+        driveEjectToken: String = ""
     ) {
         let derived = VolumeStateDTO.presentation(
             mode: mode,
@@ -85,6 +87,7 @@ public final class VolumeStateDTO: NSObject, NSSecureCoding {
         self.stableIdentity = stableIdentity ?? deviceIdentifier
         self.parentWholeDisk = parentWholeDisk ?? ""
         self.parentWholeDiskName = parentWholeDiskName ?? ""
+        self.driveEjectToken = driveEjectToken
         self.volumeName = volumeName
         self.mountPoint = mountPoint
         self.isExternal = isExternal
@@ -103,6 +106,8 @@ public final class VolumeStateDTO: NSObject, NSSecureCoding {
         self.stableIdentity = coder.decodeObject(of: NSString.self, forKey: "stableIdentity") as String? ?? self.deviceIdentifier
         self.parentWholeDisk = coder.decodeObject(of: NSString.self, forKey: "parentWholeDisk") as String? ?? ""
         self.parentWholeDiskName = coder.decodeObject(of: NSString.self, forKey: "parentWholeDiskName") as String? ?? ""
+        self.driveEjectToken = coder.containsValue(forKey: "driveEjectToken")
+            ? coder.decodeObject(of: NSString.self, forKey: "driveEjectToken") as String? ?? "" : ""
         self.volumeName = coder.decodeObject(of: NSString.self, forKey: "volumeName") as String? ?? ""
         self.mountPoint = coder.decodeObject(of: NSString.self, forKey: "mountPoint") as String? ?? ""
         self.isExternal = coder.decodeBool(forKey: "isExternal")
@@ -129,6 +134,7 @@ public final class VolumeStateDTO: NSObject, NSSecureCoding {
         coder.encode(stableIdentity, forKey: "stableIdentity")
         coder.encode(parentWholeDisk, forKey: "parentWholeDisk")
         coder.encode(parentWholeDiskName, forKey: "parentWholeDiskName")
+        coder.encode(driveEjectToken, forKey: "driveEjectToken")
         coder.encode(volumeName, forKey: "volumeName")
         coder.encode(mountPoint, forKey: "mountPoint")
         coder.encode(isExternal, forKey: "isExternal")
@@ -214,7 +220,7 @@ private extension VolumeRecoveryActionRaw {
 }
 
 @objcMembers
-public final class ServiceStateDTO: NSObject, NSSecureCoding {
+public final class ServiceStateDTO: NSObject, NSSecureCoding, Encodable {
     public static let supportsSecureCoding: Bool = true
 
     public let healthRawValue: String

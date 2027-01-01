@@ -531,35 +531,56 @@ mountpoint="${3:-}"
 
 case "$action" in
   -p)
+    # sys/loadable_fs.h uses signed return codes for probing. Disk
+    # Arbitration only consumes the printed label on FSUR_RECOGNIZED.
+    recognized=255
+    unrecognized=254
     load_disk_metadata "$device" "$identifier" || {
       echo "NTFS Access declined probe: $metadata_error" >&2
-      exit 1
+      exit "$unrecognized"
     }
     require_external_device "$identifier" || {
       echo "NTFS Access declined probe: $metadata_error" >&2
-      exit 1
+      exit "$unrecognized"
     }
     probe_tool="$(resolve_tool ntfs-3g.probe || true)"
     if [[ -n "$probe_tool" ]] && "$probe_tool" --readonly "$device" >/dev/null 2>&1; then
       volume_name="$(plist_optional_value "$loaded_plist" VolumeName)"
-      cleanup_metadata
-      if [[ -n "$volume_name" ]]; then
-        printf '%s\n' "$volume_name"
+      # On a fresh format Disk Arbitration has not populated VolumeName.
+      # Read only the confirmed NTFS volume, through a read-only descriptor.
+      if [[ "$info_mounted" == "false" && -z "$info_mountpoint" ]]; then
+        label_tool="$(resolve_tool ntfslabel || true)"
+        if [[ -n "$label_tool" ]] && label="$("$label_tool" --no-action /dev/fd/3 2>/dev/null 3<"$device")"; then
+          volume_name="$label"
+        fi
       fi
-      exit 0
+      cleanup_metadata
+      if [[ -n "$volume_name" && "$volume_name" != "." && "$volume_name" != ".." &&
+            "$volume_name" != *[[:cntrl:]/:]* ]]; then
+        printf '%s' "$volume_name"
+      fi
+      exit "$recognized"
     fi
     apple_probe="$(resolve_tool ntfs.util || true)"
     apple_probe_args=("-p" "$identifier")
     if [[ "$#" -gt 2 ]]; then
       apple_probe_args+=("${@:3}")
     fi
-    if [[ -n "$apple_probe" ]] && "$apple_probe" "${apple_probe_args[@]}" >/dev/null 2>&1; then
-      cleanup_metadata
-      exit 0
+    if [[ -n "$apple_probe" ]]; then
+      probe_result=0
+      "$apple_probe" "${apple_probe_args[@]}" >/dev/null 2>&1 || probe_result=$?
+      if [[ "$probe_result" == "$recognized" || "$probe_result" == 0 ]]; then
+        cleanup_metadata
+        exit "$recognized"
+      fi
     fi
     cleanup_metadata
     echo "NTFS Access declined probe: no NTFS filesystem evidence for /dev/$identifier" >&2
-    exit 1
+    exit "$unrecognized"
+    ;;
+  -k)
+    # No volume UUID provider. Never substitute the GPT partition UUID.
+    exit 250
     ;;
   -m)
     [[ -n "$mountpoint" ]] || fail "Mount requires a mount point" 64

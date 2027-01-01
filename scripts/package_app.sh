@@ -42,7 +42,7 @@ CANONICAL_RUNTIME_PREFIX="/Library/NTFSAccess/toolchain"
 MACFUSE_FRAMEWORK_BINARY="/Library/Filesystems/macfuse.fs/Contents/Frameworks/MFMount.framework/Versions/A/MFMount"
 MACFUSE_TEAM_ID="3T5GSNBU6W"
 PACKAGE_MINIMUM_MACOS_VERSION="13.0"
-MANAGED_MARKER_CONTENT='NTFSAccessToolchainVersion=13
+MANAGED_MARKER_CONTENT='NTFSAccessToolchainVersion=14
 NTFSAccessToolchainProfile=generation-aware-lowlevel-v1
 NTFS3GRef=d3ace19838ce37cfde55294e76841e6d2f393f9e
 NTFS3GSourceSHA256=0c8aee5840077776fe24dbb74ac6bd539eea5911de343a23191f44e1fbe5df84
@@ -58,6 +58,7 @@ NTFSWriteErrorPatchSHA256=1135c6579fedd65b60632e5f07308574d9f1494706f0e985f3f498
 NTFSUnicodeLookupPatchSHA256=8de523d267cd747627d88f4da21ada499225636ddae4dbe957ff7d93f2aac730
 NTFSWritebackPatchSHA256=e1a85b890746fe3a84431e75b797c394fbed74e1d05268587db8b4ed978a4220
 NTFSDeviceSyncErrorPatchSHA256=6b0ac441a6552d88899dd3d29a11177882aa1bf5a23e7fe35caf499f7631fb9c
+NTFSVolumeRenamePatchSHA256=bfaf784f26efbef97d739c4eac895565d0b6aa19892b67fb4a14034cb693f787
 NTFSFrontend=lowlevel-generation-aware
 NTFSLowLevelAdaptiveMtimeMode=2
 NTFSRuntimePrefix=/Library/NTFSAccess/toolchain
@@ -103,6 +104,10 @@ validate_generation_aware_lowlevel_toolchain() {
   fi
   if ! binary_contains_literal "$TOOLCHAIN_BIN_DIR/ntfs-3g" 'NTFSAccessLowLevelAdaptiveMtime=existing-open-v1'; then
     echo "Managed ntfs-3g is not the generation-aware low-level frontend." >&2
+    return 1
+  fi
+  if ! binary_contains_literal "$TOOLCHAIN_BIN_DIR/ntfs-3g" 'NTFSAccessFinder=volume-rename-v1'; then
+    echo "Managed ntfs-3g lacks Finder volume renaming." >&2
     return 1
   fi
   if ! binary_contains_literal "$TOOLCHAIN_BIN_DIR/ntfs-3g" 'NTFSAccessWritebackErrors=close-v1'; then
@@ -595,9 +600,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>com.ntfsaccess.menu</string>
   <key>CFBundleVersion</key>
-  <string>1.0.3</string>
+  <string>1.0.4</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.3</string>
+  <string>1.0.4</string>
   <key>CFBundleExecutable</key>
   <string>NTFSMenuApp</string>
   <key>CFBundleIconFile</key>
@@ -633,6 +638,10 @@ for relative_path in \
   lib/libntfs-3g.89.dylib \
   lib/libfuse.2.dylib; do
   validate_packaged_toolchain_artifact "$TOOLCHAIN_DIR/$relative_path" "$relative_path"
+  if binary_contains_literal "$TOOLCHAIN_DIR/$relative_path" '/Users/'; then
+    echo "Refusing to package $relative_path with an embedded local build path." >&2
+    exit 1
+  fi
 done
 /usr/bin/cmp -s "$MANAGED_TOOLCHAIN_LICENSE_DIR/License.rtf" "$TOOLCHAIN_LICENSE_DIR/License.rtf" || {
   echo "Packaged macFUSE license does not preserve the authenticated source bytes." >&2

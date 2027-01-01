@@ -46,6 +46,8 @@ PINNED_WRITEBACK_PATCH="$SCRIPT_DIR/../Patches/ntfs-3g/0037-lowlevel-writeback-e
 PINNED_WRITEBACK_PATCH_SHA256="e1a85b890746fe3a84431e75b797c394fbed74e1d05268587db8b4ed978a4220"
 PINNED_DEVICE_SYNC_ERROR_PATCH="$SCRIPT_DIR/../Patches/ntfs-3g/0038-darwin-device-sync-errors.patch"
 PINNED_DEVICE_SYNC_ERROR_PATCH_SHA256="6b0ac441a6552d88899dd3d29a11177882aa1bf5a23e7fe35caf499f7631fb9c"
+PINNED_VOLUME_RENAME_PATCH="$SCRIPT_DIR/../Patches/ntfs-3g/0039-darwin-volume-rename.patch"
+PINNED_VOLUME_RENAME_PATCH_SHA256="bfaf784f26efbef97d739c4eac895565d0b6aa19892b67fb4a14034cb693f787"
 MACFUSE_LIBRARY_SOURCE="/usr/local/lib/libfuse.2.dylib"
 MACFUSE_LICENSE_SOURCE="/Library/Filesystems/macfuse.fs/Contents/Resources/License.rtf"
 MACFUSE_BUNDLE="/Library/Filesystems/macfuse.fs"
@@ -290,7 +292,35 @@ MacFUSECompatibilityVersion=12.0.0
 MacFUSECurrentVersion=12.9.0
 MacOSMinimumVersion=13.0
 MacFUSEArchitectures=x86_64,arm64'
-MANAGED_MARKER_CONTENT="NTFSAccessToolchainVersion=13
+LEGACY_VERSION_THIRTEEN_MANAGED_MARKER_CONTENT='NTFSAccessToolchainVersion=13
+NTFSAccessToolchainProfile=generation-aware-lowlevel-v1
+NTFS3GRef=d3ace19838ce37cfde55294e76841e6d2f393f9e
+NTFS3GSourceSHA256=0c8aee5840077776fe24dbb74ac6bd539eea5911de343a23191f44e1fbe5df84
+NTFSPinnedDevicePatchSHA256=3180c05dfe954d6280d8ac7a30bb1dfe498dff08549175550a50983cc03c1c83
+NTFSDESTDIRInstallPatchSHA256=594f8942340b5f9c617d71296427b1d18c6925571e8631ee469098d8b8fe9abd
+NTFSLowLevelPatchSHA256=8f1ba9c3a29589ab0631233980b51f7bfbec18b9528405393cf903490e7ca4f3
+NTFSLibraryCorrectnessPatchSHA256=ed14c92be67434a89d1888b87df0609363a2f47c837a41f3458a7f05fc72fd26
+NTFSXattrFallbackPatchSHA256=7d44951ed68ba8ddb13a6de0ce48cba53b18c634066a2d9403b24d1d983b6d83
+NTFSLookupErrorPatchSHA256=7b714215d545294e352509f6529e82d0a758d758b2a0ce5ed01ca0bd5e6ab514
+NTFSDirectorySyncPatchSHA256=09c0b10bc3ea294805409576d1c5fa84dc2b57e2b34c253e9ef73aeb66aed51d
+NTFSCreationTimePatchSHA256=5f37461f351d0c06d90057614a49bad7e0c68307a94b34f6b438bc66877a10f3
+NTFSWriteErrorPatchSHA256=1135c6579fedd65b60632e5f07308574d9f1494706f0e985f3f4984be1707ece
+NTFSUnicodeLookupPatchSHA256=8de523d267cd747627d88f4da21ada499225636ddae4dbe957ff7d93f2aac730
+NTFSWritebackPatchSHA256=e1a85b890746fe3a84431e75b797c394fbed74e1d05268587db8b4ed978a4220
+NTFSDeviceSyncErrorPatchSHA256=6b0ac441a6552d88899dd3d29a11177882aa1bf5a23e7fe35caf499f7631fb9c
+NTFSFrontend=lowlevel-generation-aware
+NTFSLowLevelAdaptiveMtimeMode=2
+NTFSRuntimePrefix=/Library/NTFSAccess/toolchain
+MacFUSEHeaderRef=5c08befc7090bbe7f7c666dc2941aaba9e8537de
+MacFUSEHeaderSourceSHA256=ed4e172fedca0116113898ca484ba18e74970f48fa43a0a9129e9726a766c1d4
+MacFUSEVendorTeamID=3T5GSNBU6W
+MacFUSEVendorLibrarySHA256=1aa7efa1c13265baead0d7e83591742af0bccf210fa0a6de364e28163a0dba15
+MacFUSEVendorUnsignedSHA256=4789c225a5be5fcdf25062a8120d145ce9ed62910391197c01094d9604f52a1a
+MacFUSECompatibilityVersion=12.0.0
+MacFUSECurrentVersion=12.9.0
+MacOSMinimumVersion=13.0
+MacFUSEArchitectures=x86_64,arm64'
+MANAGED_MARKER_CONTENT="NTFSAccessToolchainVersion=14
 NTFSAccessToolchainProfile=generation-aware-lowlevel-v1
 NTFS3GRef=$DEFAULT_REF
 NTFS3GSourceSHA256=$DEFAULT_SOURCE_SHA256
@@ -306,6 +336,7 @@ NTFSWriteErrorPatchSHA256=$PINNED_WRITE_ERROR_PATCH_SHA256
 NTFSUnicodeLookupPatchSHA256=$PINNED_UNICODE_LOOKUP_PATCH_SHA256
 NTFSWritebackPatchSHA256=$PINNED_WRITEBACK_PATCH_SHA256
 NTFSDeviceSyncErrorPatchSHA256=$PINNED_DEVICE_SYNC_ERROR_PATCH_SHA256
+NTFSVolumeRenamePatchSHA256=$PINNED_VOLUME_RENAME_PATCH_SHA256
 NTFSFrontend=lowlevel-generation-aware
 NTFSLowLevelAdaptiveMtimeMode=2
 NTFSRuntimePrefix=$RUNTIME_PREFIX
@@ -932,6 +963,9 @@ validate_managed_prefix() {
       ;;
     "$LEGACY_VERSION_TWELVE_MANAGED_MARKER_CONTENT")
       validate_managed_snapshot_with_marker "$PREFIX" "$LEGACY_VERSION_TWELVE_MANAGED_MARKER_CONTENT"
+      ;;
+    "$LEGACY_VERSION_THIRTEEN_MANAGED_MARKER_CONTENT")
+      validate_managed_snapshot_with_marker "$PREFIX" "$LEGACY_VERSION_THIRTEEN_MANAGED_MARKER_CONTENT"
       ;;
     *)
       echo "Refusing to replace a prefix with invalid NTFS Access provenance: $PREFIX" >&2
@@ -1565,6 +1599,14 @@ verify_and_apply_device_sync_error_patch() {
     "$1"
 }
 
+verify_and_apply_volume_rename_patch() {
+  verify_and_apply_reviewed_patch \
+    "Darwin-volume-rename" \
+    "$PINNED_VOLUME_RENAME_PATCH" \
+    "$PINNED_VOLUME_RENAME_PATCH_SHA256" \
+    "$1"
+}
+
 prepare_pinned_macfuse_headers() {
   run_as_build_user /bin/bash -c '
     set -euo pipefail
@@ -1613,6 +1655,7 @@ build_source() {
   verify_and_apply_unicode_lookup_patch "$source_dir"
   verify_and_apply_writeback_patch "$source_dir"
   verify_and_apply_device_sync_error_patch "$source_dir"
+  verify_and_apply_volume_rename_patch "$source_dir"
 
   STAGING_DIR="$(run_as_build_user /usr/bin/mktemp -d "$BUILD_DIR/stage.XXXXXX")"
   [[ "$STAGING_DIR" == "$BUILD_DIR/stage."* && -d "$STAGING_DIR" ]] || {
@@ -1753,6 +1796,10 @@ validate_generation_aware_lowlevel_toolchain() {
   fi
   if ! binary_contains_literal "$path" 'NTFSAccessLowLevelAdaptiveMtime=existing-open-v1'; then
     echo "Managed ntfs-3g is not the generation-aware low-level frontend: $path" >&2
+    return 1
+  fi
+  if ! binary_contains_literal "$path" 'NTFSAccessFinder=volume-rename-v1'; then
+    echo "Managed ntfs-3g lacks Finder volume renaming." >&2
     return 1
   fi
   if ! binary_contains_literal "$path" 'NTFSAccessWritebackErrors=close-v1'; then

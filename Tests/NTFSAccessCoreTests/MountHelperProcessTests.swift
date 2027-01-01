@@ -5,6 +5,37 @@ import XCTest
 extension LockedStatus: @unchecked Sendable {}
 
 final class MountHelperProcessTests: XCTestCase {
+    func testWorkerLaunchWaitsUntilTheVolumeReplacesTheMountDirectory() {
+        let worker = "/Library/NTFSAccess/toolchain/bin/ntfs-3g"
+        let target = "/Volumes/Work Drive"
+        let options = ["local", "fsname=/dev/disk42s2"]
+        var attempts = 0
+        let verify = MountHelperProcess.makeActiveWorkerOptionVerifier(
+            ntfs3gPath: worker,
+            commandRunner: { _, _, _, _ in ShellResult(status: 0, stdout: "42", stderr: "") },
+            processExecutableResolver: { _ in worker },
+            processArgumentsResolver: { _ in
+                [worker, "/dev/fd/3", target, "-o", options.joined(separator: ",")]
+            },
+            mountReady: { device, point in
+                XCTAssertEqual(device, "disk42s2")
+                XCTAssertEqual(point, target)
+                attempts += 1
+                return attempts == 3
+            }
+        )
+        XCTAssertTrue(verify("disk42s2", target, options))
+        XCTAssertEqual(attempts, 3)
+        XCTAssertFalse(verify("disk42s2", target, options + ["ro"]))
+        XCTAssertEqual(attempts, 3)
+    }
+
+    func testOrdinaryMountDirectoryIsNotAReadyVolume() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        XCTAssertFalse(MountHelperProcess.mountIsVisible(deviceIdentifier: "disk42s2", mountPoint: directory.path))
+    }
+
     func testActiveWorkerOptionsRequireAnExactSetForTheRequestedMount() {
         let expected = [
             "allow_other",
@@ -123,7 +154,7 @@ final class MountHelperProcessTests: XCTestCase {
             [
                 "allow_other",
                 "defer_permissions",
-                "volname=My_Drive",
+                "volname=My Drive",
                 "local",
                 "auto_xattr",
                 "auto_cache",
@@ -136,7 +167,7 @@ final class MountHelperProcessTests: XCTestCase {
         )
         XCTAssertEqual(
             MountHelperProcess.mountOptions(user: user, readOnly: true, volumeName: "My Drive"),
-            ["uid=501", "gid=20", "umask=022", "allow_other", "ro", "volname=My_Drive", "local"]
+            ["uid=501", "gid=20", "umask=022", "allow_other", "ro", "volname=My Drive", "local"]
         )
     }
 
@@ -149,7 +180,7 @@ final class MountHelperProcessTests: XCTestCase {
                 [
                     "allow_other",
                     "defer_permissions",
-                    "volname=My_Drive",
+                    "volname=My Drive",
                     "local",
                     "auto_xattr",
                     "auto_cache",
@@ -159,17 +190,17 @@ final class MountHelperProcessTests: XCTestCase {
                     "iosize=1048576",
                     "daemon_timeout=180"
                 ],
-                ["allow_other", "defer_permissions", "volname=My_Drive", "local", "daemon_timeout=180"],
-                ["allow_other", "defer_permissions", "volname=My_Drive", "daemon_timeout=180"],
+                ["allow_other", "defer_permissions", "volname=My Drive", "local", "daemon_timeout=180"],
+                ["allow_other", "defer_permissions", "volname=My Drive", "daemon_timeout=180"],
                 ["allow_other", "defer_permissions", "daemon_timeout=180"]
             ]
         )
         XCTAssertEqual(
             MountHelperProcess.mountOptionSets(user: user, readOnly: true, volumeName: "My Drive"),
             [
-                ["uid=501", "gid=20", "umask=022", "allow_other", "ro", "volname=My_Drive", "local"],
-                ["uid=501", "gid=20", "umask=022", "allow_other", "ro", "volname=My_Drive", "local", "noatime"],
-                ["uid=501", "gid=20", "umask=022", "allow_other", "ro", "volname=My_Drive"],
+                ["uid=501", "gid=20", "umask=022", "allow_other", "ro", "volname=My Drive", "local"],
+                ["uid=501", "gid=20", "umask=022", "allow_other", "ro", "volname=My Drive", "local", "noatime"],
+                ["uid=501", "gid=20", "umask=022", "allow_other", "ro", "volname=My Drive"],
                 ["uid=501", "gid=20", "umask=022", "allow_other", "ro"],
                 ["uid=501", "gid=20", "umask=022", "ro"]
             ]
@@ -219,7 +250,7 @@ final class MountHelperProcessTests: XCTestCase {
 
         XCTAssertTrue(firstOptions.contains("allow_other"))
         XCTAssertTrue(firstOptions.contains("defer_permissions"))
-        XCTAssertTrue(firstOptions.contains("volname=My_Drive"))
+        XCTAssertTrue(firstOptions.contains("volname=My Drive"))
         XCTAssertTrue(firstOptions.contains("local"))
         XCTAssertTrue(firstOptions.contains("auto_xattr"))
         XCTAssertTrue(firstOptions.contains("auto_cache"))

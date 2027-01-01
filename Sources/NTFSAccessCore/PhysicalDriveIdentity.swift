@@ -4,7 +4,7 @@ import Foundation
 import IOKit
 import IOKit.storage
 
-enum PhysicalDriveIdentity {
+package enum PhysicalDriveIdentity {
     static func attachmentIdentity(for bsdName: String) -> String? {
         guard let normalizedBSDName = wholeDiskBSDName(from: bsdName) else {
             return nil
@@ -131,7 +131,7 @@ enum PhysicalDriveIdentity {
         return nil
     }
 
-    private static func wholeDiskBSDName(from raw: String) -> String? {
+    package static func wholeDiskBSDName(from raw: String) -> String? {
         var normalized = raw.hasPrefix("/dev/")
             ? String(raw.dropFirst("/dev/".count))
             : raw

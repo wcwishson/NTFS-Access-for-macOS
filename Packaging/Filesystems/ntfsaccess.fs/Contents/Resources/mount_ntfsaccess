@@ -8,4 +8,28 @@ if [[ ! -x "$APP_HELPER" ]]; then
   exit 72
 fi
 
+# mount(8) supplies repeated -o arguments before the two paths. The .util
+# callback supplies the paths first. Keep the runtime's device-first ABI
+# and pass each option separately so an embedded ro is never overlooked.
+if [[ "${1:-}" == -o ]]; then
+  flags=()
+  while [[ "${1:-}" == -o ]]; do
+    if [[ $# -lt 4 || -z "$2" || "$2" == *, || "$2" == *$'\n'* || "$2" == *$'\r'* ]]; then
+      echo "NTFS Access: invalid mount option list" >&2
+      exit 64
+    fi
+    IFS=, read -r -a options <<< "$2"
+    for option in "${options[@]}"; do
+      case "$option" in
+        rdonly|ro|readonly|read-only|rw|writable|nosuid|nodev|noowners|local|automounted|noatime|ntfsaccess_attachment=*|volname=*)
+          flags+=("$option") ;;
+        *) echo "NTFS Access: unsupported mount option" >&2; exit 64 ;;
+      esac
+    done
+    shift 2
+  done
+  [[ $# -eq 2 && "${1:-}" != -* && "${2:-}" == /Volumes/* ]] || exit 64
+  set -- "$1" "$2" "${flags[@]}"
+fi
+
 exec "$APP_HELPER" --mount-helper "$@"

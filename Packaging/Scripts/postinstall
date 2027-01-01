@@ -623,7 +623,15 @@ repair_privileged_install_paths() {
   /usr/bin/codesign --verify --deep --strict "$PRIVILEGED_RUNTIME"
   verify_authenticated_executable_copies
   repair_payload_tree "$APP_PATH" "application bundle"
-  repair_payload_tree "$FILESYSTEM_BUNDLE" "filesystem bundle"
+  # Installer normally delivers these files with their final ownership
+  # and modes. Avoid rewriting protected helpers on every upgrade.
+  if ! verify_payload_tree "$FILESYSTEM_BUNDLE"; then
+    repair_payload_tree "$FILESYSTEM_BUNDLE" "filesystem bundle"
+    repair_file_mode "$FILESYSTEM_BUNDLE/Contents/Resources/mount_ntfsaccess" 755 "filesystem mount helper"
+    repair_file_mode "$FILESYSTEM_BUNDLE/Contents/Resources/ntfsaccess.util" 755 "filesystem utility"
+    repair_file_mode "$FILESYSTEM_BUNDLE/Contents/Resources/newfs_ntfsaccess" 755 "filesystem formatter"
+    repair_file_mode "$FILESYSTEM_BUNDLE/Contents/Info.plist" 644 "filesystem metadata"
+  fi
   repair_payload_tree "$TOOLCHAIN_ROOT" "managed toolchain"
   repair_directory "$APP_SUPPORT" "application support"
 
@@ -656,10 +664,6 @@ repair_privileged_install_paths() {
     esac
   done
 
-  repair_file_mode "$FILESYSTEM_BUNDLE/Contents/Resources/mount_ntfsaccess" 755 "filesystem mount helper"
-  repair_file_mode "$FILESYSTEM_BUNDLE/Contents/Resources/ntfsaccess.util" 755 "filesystem utility"
-  repair_file_mode "$FILESYSTEM_BUNDLE/Contents/Resources/newfs_ntfsaccess" 755 "filesystem formatter"
-  repair_file_mode "$FILESYSTEM_BUNDLE/Contents/Info.plist" 644 "filesystem metadata"
   repair_file_mode "$UNINSTALL_PATH" 755 "uninstaller"
   repair_file_mode "$DAEMON_PLIST" 644 "mount daemon plist"
   repair_file_mode "$AGENT_PLIST" 644 "menu agent plist"
@@ -834,6 +838,10 @@ require_path_metadata() {
 verify_privileged_installation() {
   verify_payload_tree "$APP_PATH"
   verify_payload_tree "$FILESYSTEM_BUNDLE"
+  require_path_metadata "$FILESYSTEM_BUNDLE/Contents/Resources/mount_ntfsaccess" 755
+  require_path_metadata "$FILESYSTEM_BUNDLE/Contents/Resources/ntfsaccess.util" 755
+  require_path_metadata "$FILESYSTEM_BUNDLE/Contents/Resources/newfs_ntfsaccess" 755
+  require_path_metadata "$FILESYSTEM_BUNDLE/Contents/Info.plist" 644
   verify_payload_tree "$TOOLCHAIN_ROOT"
   require_path_metadata "$APP_SUPPORT" 755
   require_path_metadata "$UNINSTALL_PATH" 755

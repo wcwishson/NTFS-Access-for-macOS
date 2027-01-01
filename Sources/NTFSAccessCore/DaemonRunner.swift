@@ -151,6 +151,24 @@ public final class DaemonRunner: @unchecked Sendable {
         }
     }
 
+    public func ejectDriveBlocking(stableIdentity: String, token: String) -> OperationResultDTO {
+        let action = { [self] in
+            var outcome = NTFSOrchestrator.DriveEjectOutcome.rejected
+            let state = runOperation("eject_drive", reason: "eject drive", stage: "orchestrator.eject_drive",
+                         progress: .repairing, target: stableIdentity, prepare: {}) {
+                let result = orchestrator.ejectDrive(stableIdentity: stableIdentity, token: token)
+                outcome = result.outcome
+                return result.state
+            }
+            // macOS may detach idle siblings before a busy partition refuses.
+            if outcome != .rejected { scanNow(reason: "disk changed") }
+            let succeeded = outcome == .ejected
+            return OperationResultDTO(success: succeeded, message: succeeded ? "Drive ejected." : state.lastError)
+        }
+        if DispatchQueue.getSpecific(key: scanQueueKey) != nil { return action() }
+        return scanQueue.sync(execute: action)
+    }
+
     private func scheduleScan(reason: String) -> Bool {
         requestLock.lock()
         defer { requestLock.unlock() }
@@ -425,6 +443,7 @@ public final class DaemonRunner: @unchecked Sendable {
         DARegisterDiskAppearedCallback(session, nil, daemonDiskAppearedCallback, context)
         DARegisterDiskDisappearedCallback(session, nil, daemonDiskDisappearedCallback, context)
         DARegisterDiskDescriptionChangedCallback(session, nil, nil, daemonDiskDescriptionChangedCallback, context)
+        DARegisterDiskEjectApprovalCallback(session, nil, daemonDiskEjectApprovalCallback, context)
         DASessionScheduleWithRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
     }
 
@@ -438,6 +457,11 @@ public final class DaemonRunner: @unchecked Sendable {
 
     func handleDiskDescriptionChanged() {
         handleDiskEvent(reason: "disk changed")
+    }
+
+    func handleDiskEjectRequest(_ device: String) {
+        orchestrator.driveEjections.record(device)
+        handleDiskDescriptionChanged()
     }
 
     private func handleDiskEvent(reason: String) {
@@ -500,4 +524,11 @@ private let daemonDiskDescriptionChangedCallback: DADiskDescriptionChangedCallba
         return
     }
     runner.handleDiskDescriptionChanged()
+}
+
+private let daemonDiskEjectApprovalCallback: DADiskEjectApprovalCallback = { disk, context in
+    if let name = DADiskGetBSDName(disk) {
+        daemonRunnerFromContext(context)?.handleDiskEjectRequest(String(cString: name))
+    }
+    return nil // Observe the user's intent without ever vetoing an eject.
 }

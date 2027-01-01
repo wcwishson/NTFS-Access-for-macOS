@@ -150,7 +150,13 @@ public struct MountConfiguration {
         guard let raw else {
             return nil
         }
-        return sanitizeVolumeName(raw).replacingOccurrences(of: " ", with: "_")
+        // The display label travels in a single argv value. Keep spaces and
+        // Unicode, but never let a label escape into another FUSE option.
+        let reserved = CharacterSet(charactersIn: ",/\\:")
+            .union(.controlCharacters).union(.newlines)
+        let label = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: reserved).joined(separator: "_")
+        return label.isEmpty || label == "." || label == ".." ? "NTFS-Volume" : label
     }
 
     private func optionKey(_ raw: String) -> String {

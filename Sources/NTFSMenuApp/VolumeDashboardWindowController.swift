@@ -1,658 +1,415 @@
+import NTFSAccessControl
 import AppKit
+import SwiftUI
+import NTFSAccessCore
+import NTFSAccessShared
 
 @MainActor
 final class VolumeDashboardWindowController: NSWindowController, NSWindowDelegate {
     var onClose: (() -> Void)?
+    let dashboard: DriveDashboard
 
-    private let viewModel: VolumeStatusViewModel
-    private let launchPreferences: AppLaunchPreferences
-    private let rowsStack = NSStackView()
-    private let rowsDocumentView = FlippedDocumentView()
-    private let scrollView = NSScrollView()
-    private let serviceLabel = NSTextField(labelWithString: "Checking NTFS Access...")
-    private let updatedLabel = NSTextField(labelWithString: "")
-    private let emptyLabel = NSTextField(labelWithString: "No external NTFS drives connected.")
-    private lazy var startWithMacCheckbox = NSButton(
-        checkboxWithTitle: "Start with this Mac",
-        target: self,
-        action: #selector(handleStartWithMacToggle)
-    )
-    private lazy var startMinimizedCheckbox = NSButton(
-        checkboxWithTitle: "Start minimized",
-        target: self,
-        action: #selector(handleStartMinimizedToggle)
-    )
-    private var pollTimer: Timer?
-    private var rowsDocumentWidthConstraint: NSLayoutConstraint?
-    private var rowsDocumentHeightConstraint: NSLayoutConstraint?
-    private var renderedRowsSignature: [String]?
-    private var renderedRowsMinimumHeight: CGFloat = 0
-
-    init(
-        viewModel: VolumeStatusViewModel = VolumeStatusViewModel(),
-        launchPreferences: AppLaunchPreferences = .shared
-    ) {
-        self.viewModel = viewModel
-        self.launchPreferences = launchPreferences
-
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: DashboardLayout.windowWidth, height: DashboardLayout.windowHeight),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "NTFS Drives"
-        window.minSize = NSSize(width: DashboardLayout.windowMinWidth, height: DashboardLayout.windowMinHeight)
-        window.maxSize = NSSize(width: DashboardLayout.windowMaxWidth, height: DashboardLayout.windowMaxHeight)
-
+    init(viewModel: VolumeStatusViewModel = VolumeStatusViewModel(),
+         launchPreferences: AppLaunchPreferences = .shared) {
+        let dashboard = DriveDashboard(viewModel: viewModel, launchPreferences: launchPreferences)
+        self.dashboard = dashboard
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 924, height: 570),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.title = "NTFS Access"
+        window.toolbarStyle = .unified
+        window.isReleasedWhenClosed = false
         super.init(window: window)
         window.delegate = self
-        window.contentView = makeContentView()
-
-        viewModel.onChange = { [weak self] snapshot in
-            self?.render(snapshot)
+        let content = NSHostingController(rootView: DashboardView(model: dashboard))
+        content.sizingOptions = []
+        window.contentViewController = content
+        window.contentMinSize = NSSize(width: 760, height: 440)
+        window.setContentSize(NSSize(width: 924, height: 570))
+        window.center()
+        window.setFrameAutosaveName("NTFSAccessDashboard")
+        // SwiftUI installs its toolbar during the first layout of the split view.
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.toolbar?.displayMode = .iconAndLabel
+        if #available(macOS 14, *) {
+            window.addTitlebarAccessoryViewController(SidebarToggle.accessory(for: dashboard))
         }
+        dashboard.applyAppearance = { [weak window] appearance in window?.appearance = appearance }
+        dashboard.updateAppearance()
     }
 
-    required init?(coder: NSCoder) {
-        nil
-    }
+    required init?(coder: NSCoder) { nil }
+
+    var words: DashboardStrings { dashboard.words }
+    func openDiskUtility() { dashboard.openDiskUtility() }
 
     override func showWindow(_ sender: Any?) {
         super.showWindow(sender)
-        window?.center()
-        window?.makeKeyAndOrderFront(sender)
-        NSApp.activate(ignoringOtherApps: true)
-        refreshLaunchControls()
-        startPolling()
-        viewModel.refresh()
-    }
-
-    override func close() {
-        stopPolling()
-        super.close()
+        window?.toolbar?.displayMode = .iconAndLabel
+        window?.makeKeyAndOrderFront(nil)
+        dashboard.start()
     }
 
     func windowWillClose(_ notification: Notification) {
-        stopPolling()
+        dashboard.stop()
         onClose?()
     }
+}
 
-    func windowDidResize(_ notification: Notification) {
-        updateRowsDocumentFrame()
+// Keep the toggle beside the window controls, independent of toolbar overflow.
+struct SidebarToggle: View {
+    @ObservedObject var model: DriveDashboard
+
+    static func accessory(for model: DriveDashboard) -> NSTitlebarAccessoryViewController {
+        let accessory = NSTitlebarAccessoryViewController()
+        accessory.layoutAttribute = .leading
+        accessory.view = NSHostingView(rootView: SidebarToggle(model: model))
+        accessory.view.setFrameSize(accessory.view.fittingSize)
+        return accessory
     }
 
-    private func makeContentView() -> NSView {
-        let root = NSStackView()
-        root.orientation = .vertical
-        root.alignment = .leading
-        root.spacing = 12
-        root.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
-        root.translatesAutoresizingMaskIntoConstraints = false
-
-        let titleLabel = NSTextField(labelWithString: "NTFS Drives")
-        titleLabel.font = .systemFont(ofSize: 20, weight: .semibold)
-
-        let rescanButton = NSButton(title: "Rescan", target: self, action: #selector(handleRescan))
-        rescanButton.bezelStyle = .rounded
-
-        let header = NSStackView(views: [titleLabel, NSView(), rescanButton])
-        header.orientation = .horizontal
-        header.alignment = .centerY
-        header.spacing = 8
-
-        serviceLabel.textColor = .secondaryLabelColor
-        serviceLabel.lineBreakMode = .byTruncatingTail
-        serviceLabel.maximumNumberOfLines = 1
-        serviceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        serviceLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        updatedLabel.textColor = .tertiaryLabelColor
-        updatedLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        emptyLabel.textColor = .secondaryLabelColor
-        emptyLabel.alignment = .center
-
-        let statusLine = NSStackView(views: [serviceLabel, NSView(), updatedLabel])
-        statusLine.orientation = .horizontal
-        statusLine.alignment = .centerY
-        statusLine.spacing = 8
-
-        startWithMacCheckbox.toolTip = "Open NTFS Access automatically when this Mac starts."
-        startMinimizedCheckbox.toolTip = "Keep the NTFS Drives window hidden when NTFS Access opens at login."
-        let launchSettingsLine = NSStackView(views: [startWithMacCheckbox, startMinimizedCheckbox, NSView()])
-        launchSettingsLine.orientation = .horizontal
-        launchSettingsLine.alignment = .centerY
-        launchSettingsLine.spacing = 16
-        refreshLaunchControls()
-
-        rowsStack.orientation = .vertical
-        rowsStack.alignment = .width
-        rowsStack.spacing = 8
-        rowsStack.translatesAutoresizingMaskIntoConstraints = false
-
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
-        scrollView.borderType = .noBorder
-        scrollView.drawsBackground = false
-
-        rowsDocumentView.translatesAutoresizingMaskIntoConstraints = false
-        rowsDocumentView.addSubview(rowsStack)
-        scrollView.documentView = rowsDocumentView
-
-        let widthConstraint = rowsDocumentView.widthAnchor.constraint(equalToConstant: 520)
-        let heightConstraint = rowsDocumentView.heightAnchor.constraint(equalToConstant: 220)
-        rowsDocumentWidthConstraint = widthConstraint
-        rowsDocumentHeightConstraint = heightConstraint
-
-        root.addArrangedSubview(header)
-        root.addArrangedSubview(statusLine)
-        root.addArrangedSubview(launchSettingsLine)
-        root.addArrangedSubview(scrollView)
-
-        let contentView = NSView()
-        contentView.addSubview(root)
-
-        NSLayoutConstraint.activate([
-            root.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
-            root.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-            root.topAnchor.constraint(equalTo: contentView.topAnchor),
-            root.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
-            contentView.widthAnchor.constraint(lessThanOrEqualToConstant: DashboardLayout.windowMaxWidth),
-            header.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -32),
-            statusLine.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -32),
-            launchSettingsLine.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -32),
-            scrollView.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -32),
-            scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 220),
-            widthConstraint,
-            heightConstraint,
-            rowsStack.leadingAnchor.constraint(equalTo: rowsDocumentView.leadingAnchor),
-            rowsDocumentView.widthAnchor.constraint(equalTo: rowsStack.widthAnchor),
-            rowsStack.topAnchor.constraint(equalTo: rowsDocumentView.topAnchor)
-        ])
-
-        return contentView
-    }
-
-    private func startPolling() {
-        guard pollTimer == nil else {
-            return
-        }
-
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.viewModel.refresh()
+    var body: some View {
+        Button(action: model.toggleSidebar) {
+            VStack(spacing: 3) {
+                if #available(macOS 26, *) {
+                    icon.glassEffect(.regular.interactive(), in: .circle)
+                } else {
+                    icon
+                }
+                Text(model.words("Sidebar"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
+            .frame(width: 78)
+            .padding(.top, 2)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(model.sidebarAction)
+        .help(model.tips ? model.sidebarAction : "")
     }
 
-    private func stopPolling() {
-        pollTimer?.invalidate()
-        pollTimer = nil
-    }
-
-    private func render(_ snapshot: DashboardSnapshot) {
-        serviceLabel.stringValue = serviceText(for: snapshot)
-        updatedLabel.stringValue = snapshot.updatedAt.map { "Updated \(Self.timeFormatter.string(from: $0))" } ?? ""
-        let signature = rowsSignature(for: snapshot.rows)
-        guard signature != renderedRowsSignature else {
-            return
-        }
-        renderedRowsSignature = signature
-        renderRows(snapshot.rows)
-    }
-
-    private func rowsSignature(for rows: [VolumeStatusRow]) -> [String] {
-        if rows.isEmpty {
-            return ["empty"]
-        }
-
-        return rows.map { row in
-            [
-                row.id,
-                row.deviceIdentifier,
-                row.parentWholeDisk,
-                row.driveGroupTitle,
-                row.displayName,
-                row.mountPoint,
-                row.modeLabel,
-                row.reasonLabel,
-                row.statusColor.rawValue,
-                row.primaryAction.rawValue,
-                row.isFixEnabled ? "fix" : "healthy"
-            ].joined(separator: "|")
-        }
-    }
-
-    private func renderRows(_ rows: [VolumeStatusRow]) {
-        rowsStack.arrangedSubviews.forEach { view in
-            rowsStack.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
-
-        guard !rows.isEmpty else {
-            renderedRowsMinimumHeight = DashboardLayout.emptyRowsHeight
-            rowsStack.addArrangedSubview(emptyLabel)
-            updateRowsDocumentFrame()
-            return
-        }
-
-        let groups = DriveGroup.group(rows)
-        renderedRowsMinimumHeight = DashboardLayout.documentHeight(for: groups)
-        for group in groups {
-            rowsStack.addArrangedSubview(DriveGroupView(group: group, target: self))
-        }
-
-        updateRowsDocumentFrame()
-    }
-
-    private func updateRowsDocumentFrame() {
-        let contentWidth = max(scrollView.contentSize.width, 1)
-        rowsDocumentWidthConstraint?.constant = contentWidth
-        let minimumContentHeight = max(scrollView.contentSize.height, renderedRowsMinimumHeight, 1)
-        rowsDocumentHeightConstraint?.constant = minimumContentHeight
-        rowsDocumentView.frame = NSRect(x: 0, y: 0, width: contentWidth, height: minimumContentHeight)
-        rowsStack.layoutSubtreeIfNeeded()
-
-        let fittingHeight = max(rowsStack.fittingSize.height, renderedRowsMinimumHeight)
-        let contentHeight = max(scrollView.contentSize.height, fittingHeight, 1)
-        rowsDocumentHeightConstraint?.constant = contentHeight
-        rowsDocumentView.frame = NSRect(x: 0, y: 0, width: contentWidth, height: contentHeight)
-        rowsDocumentView.needsLayout = true
-        rowsStack.needsLayout = true
-        scrollView.reflectScrolledClipView(scrollView.contentView)
-    }
-
-    private func serviceText(for snapshot: DashboardSnapshot) -> String {
-        if snapshot.serviceMessage.isEmpty {
-            return "Service: \(snapshot.serviceHealth.rawValue)"
-        }
-
-        return "Service: \(snapshot.serviceHealth.rawValue) - \(Self.compactMessage(snapshot.serviceMessage))"
-    }
-
-    private static func compactMessage(_ message: String) -> String {
-        let singleLine = message
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard singleLine.count > DashboardLayout.compactMessageLimit else {
-            return singleLine
-        }
-
-        let endIndex = singleLine.index(singleLine.startIndex, offsetBy: DashboardLayout.compactMessageLimit)
-        return "\(singleLine[..<endIndex])..."
-    }
-
-    @objc private func handleRescan() {
-        viewModel.rescan()
-    }
-
-    @objc private func handleStartWithMacToggle() {
-        let shouldEnable = startWithMacCheckbox.state == .on
-        startWithMacCheckbox.isEnabled = false
-        startMinimizedCheckbox.isEnabled = false
-        defer {
-            startWithMacCheckbox.isEnabled = true
-            startMinimizedCheckbox.isEnabled = true
-            refreshLaunchControls()
-        }
-
-        do {
-            try launchPreferences.setStartWithMacEnabled(shouldEnable)
-        } catch {
-            showLaunchPreferenceError(error)
-        }
-    }
-
-    @objc private func handleStartMinimizedToggle() {
-        let shouldMinimize = startMinimizedCheckbox.state == .on
-        startWithMacCheckbox.isEnabled = false
-        startMinimizedCheckbox.isEnabled = false
-        defer {
-            startWithMacCheckbox.isEnabled = true
-            startMinimizedCheckbox.isEnabled = true
-            refreshLaunchControls()
-        }
-
-        do {
-            try launchPreferences.setStartMinimized(shouldMinimize)
-        } catch {
-            showLaunchPreferenceError(error)
-        }
-    }
-
-    private func refreshLaunchControls() {
-        let configuration = launchPreferences.configuration
-        startWithMacCheckbox.state = configuration.startWithMacEnabled ? .on : .off
-        startMinimizedCheckbox.state = configuration.startMinimized ? .on : .off
-    }
-
-    private func showLaunchPreferenceError(_ error: Error) {
-        let alert = NSAlert()
-        alert.messageText = "Could not update startup setting"
-        alert.informativeText = error.localizedDescription
-        alert.addButton(withTitle: "OK")
-        alert.beginSheetModal(for: window ?? NSWindow()) { _ in }
-    }
-
-    @objc fileprivate func handleFix(_ sender: VolumeRowButton) {
-        guard let row = sender.row else {
-            return
-        }
-
-        viewModel.fix(row: row)
-    }
-
-    @objc fileprivate func handleOpenInFinder(_ sender: VolumeRowButton) {
-        guard let row = sender.row else {
-            return
-        }
-
-        viewModel.openInFinder(row: row)
-    }
-
-    @objc fileprivate func handleEject(_ sender: VolumeRowButton) {
-        guard let row = sender.row else {
-            return
-        }
-
-        viewModel.eject(row: row)
-    }
-
-    @objc fileprivate func handleDetails(_ sender: VolumeRowButton) {
-        guard let row = sender.row else {
-            return
-        }
-
-        let alert = NSAlert()
-        alert.messageText = row.displayName
-        alert.informativeText = viewModel.detailsMessage(for: row)
-        alert.addButton(withTitle: "OK")
-        alert.beginSheetModal(for: window ?? NSWindow()) { _ in }
-    }
-
-    private static let timeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .none
-        formatter.timeStyle = .medium
-        return formatter
-    }()
-}
-
-private final class FlippedDocumentView: NSView {
-    override var isFlipped: Bool {
-        true
+    private var icon: some View {
+        Image(systemName: "sidebar.left")
+            .renderingMode(.template)
+            .foregroundStyle(Color(nsColor: .labelColor))
+            .font(.system(size: 16))
+            .frame(width: 36, height: 36)
     }
 }
 
-private struct DriveGroup {
-    let title: String
-    let subtitle: String
+struct DashboardSelection: Hashable {
+    let disk: String
+    let volume: String?
+}
+
+struct DriveGroup: Identifiable {
+    let id: String
     let rows: [VolumeStatusRow]
+    var first: VolumeStatusRow { rows[0] }
+
+    var attachmentToken: String? {
+        guard let token = rows.first?.driveEjectToken, !token.isEmpty,
+              Set(rows.map(\.stableIdentity)).count == rows.count,
+              rows.allSatisfy({
+                  !$0.stableIdentity.isEmpty && $0.driveEjectToken == token && $0.parentWholeDisk == id &&
+                      PhysicalDriveIdentity.wholeDiskBSDName(from: $0.deviceIdentifier) == id
+              })
+        else { return nil }
+        return token
+    }
+
+    var mountCandidates: [VolumeStatusRow] { rows.filter(\.readyForBulkMount) }
 
     static func group(_ rows: [VolumeStatusRow]) -> [DriveGroup] {
-        let grouped = Dictionary(grouping: rows) { row in
-            row.parentWholeDisk.isEmpty ? row.driveDisplayName : row.parentWholeDisk
+        let groups = Dictionary(grouping: rows, by: \.driveSortKey)
+        return groups.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.map {
+            DriveGroup(id: $0, rows: groups[$0]!)
         }
+    }
+}
 
-        return grouped.map { _, rows in
-            let sortedRows = rows.sorted {
-                $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
+@MainActor
+final class DriveDashboard: ObservableObject {
+    let actions: VolumeStatusViewModel
+    private let launchPreferences: AppLaunchPreferences
+    private var active = false
+    private var readingSpace = false
+    private var spaceGeneration = 0
+    private var bulkTask: Task<Void, Never>?
+    private var driveTask: Task<Void, Never>?
+    private var readingAttachment: DriveStorage.Attachment?
+    @Published private(set) var driveInfo: DriveInfo?
+    @Published private(set) var readingDrive = false
+    @Published private(set) var snapshot = DashboardSnapshot.initial
+    @Published private(set) var storage: [String: DriveStorage] = [:]
+    @Published private(set) var launch = AppLaunchConfiguration(startWithMacEnabled: false, startMinimized: false)
+    @Published private(set) var mountProgress: (disk: String, index: Int, count: Int)?
+    var mountingGroup: String? { mountProgress?.disk }
+    @Published private(set) var sidebarSelection: DashboardSelection?
+    @Published var columnVisibility: NavigationSplitViewVisibility = .all
+    var sidebarAction: String { words(columnVisibility == .detailOnly ? "Show Sidebar" : "Hide Sidebar") }
+
+    var selectedDisk: String? { sidebarSelection?.disk }
+    var selectedVolume: String? { sidebarSelection?.volume }
+    @Published var notice: String?
+    @Published var settingsOpen = false
+    @Published var automaticUpdates: Bool {
+        didSet { defaults.set(automaticUpdates, forKey: "AutomaticUpdateChecks") }
+    }
+    @Published private(set) var checking = false
+    @Published private(set) var checkStatus: String?
+    @Published private(set) var availableVersion: String?
+    @Published var theme: String {
+        didSet { defaults.set(theme, forKey: "Appearance"); updateAppearance() }
+    }
+    @Published var language: String {
+        didSet {
+            defaults.set(language, forKey: "DashboardLanguage")
+            if language != oldValue { onLanguageChange?() }
+        }
+    }
+    var onLanguageChange: (() -> Void)?
+    @Published var tips: Bool {
+        didSet { defaults.set(tips, forKey: "ShowTips") }
+    }
+    var applyAppearance: ((NSAppearance?) -> Void)?
+    private let defaults: UserDefaults
+    var words: DashboardStrings { DashboardStrings(language) }
+    var groups: [DriveGroup] { DriveGroup.group(snapshot.rows) }
+    var selection: DriveGroup? { groups.first { $0.id == selectedDisk } ?? groups.first }
+
+    init(viewModel: VolumeStatusViewModel, launchPreferences: AppLaunchPreferences, defaults: UserDefaults = .standard) {
+        actions = viewModel
+        self.launchPreferences = launchPreferences
+        self.defaults = defaults
+        automaticUpdates = defaults.object(forKey: "AutomaticUpdateChecks") as? Bool ?? true
+        if let data = defaults.data(forKey: "LastRelease"),
+           let release = try? JSONDecoder().decode(ReleaseCheck.self, from: data),
+           release.installed == ReleaseCheck.current, release.available {
+            availableVersion = release.latest
+        }
+        theme = defaults.string(forKey: "Appearance") ?? "system"
+        language = defaults.string(forKey: "DashboardLanguage") ?? "system"
+        tips = defaults.object(forKey: "ShowTips") as? Bool ?? true
+        actions.onChange = { [weak self] in self?.update($0) }
+    }
+
+    func toggleSidebar() {
+        withAnimation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .default) {
+            columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+        }
+    }
+
+    func reloadPreferences() {
+        defaults.synchronize()
+        launch = launchPreferences.configuration
+        let prefs = DashboardPreferences(defaults: defaults, launch: launch)
+        if theme != prefs.appearance { theme = prefs.appearance }
+        if tips != prefs.showTips { tips = prefs.showTips }
+        if language != prefs.language { language = prefs.language }
+        if automaticUpdates != prefs.automaticUpdates { automaticUpdates = prefs.automaticUpdates }
+    }
+
+    func checkForUpdates(manual: Bool = false) {
+        let last = defaults.object(forKey: "LastReleaseCheck") as? Date
+        guard !checking, manual || ReleaseCheck.due(enabled: automaticUpdates, lastAttempt: last) else { return }
+        checking = true
+        defaults.set(Date(), forKey: "LastReleaseCheck")
+        Task {
+            defer { checking = false }
+            do {
+                let result = try await ReleaseCheck.latestRelease()
+                defaults.set(try JSONEncoder().encode(result), forKey: "LastRelease")
+                availableVersion = result.available ? result.latest : nil
+                checkStatus = result.available ? nil : "Up to date"
+            } catch {
+                checkStatus = "Could not check for updates."
             }
-            let first = sortedRows[0]
-            return DriveGroup(
-                title: first.driveGroupTitle,
-                subtitle: subtitle(for: first, count: sortedRows.count),
-                rows: sortedRows
-            )
         }
-        .sorted {
-            guard let lhsFirst = $0.rows.first,
-                  let rhsFirst = $1.rows.first else {
-                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+    }
+
+    func openProject(releases: Bool) {
+        if !NSWorkspace.shared.open(releases ? ReleaseCheck.releases : ReleaseCheck.repository) {
+            checkStatus = "Could not open GitHub."
+        }
+    }
+
+    var problemReport: ProblemReport {
+        ProblemReport(health: snapshot.serviceHealth, operation: snapshot.operation,
+                      volumes: snapshot.rows.map(\.presentationState),
+                      mounted: snapshot.rows.filter { !$0.mountPoint.isEmpty }.count)
+    }
+
+    func updateAppearance() {
+        switch theme {
+        case "light": applyAppearance?(NSAppearance(named: .aqua))
+        case "dark": applyAppearance?(NSAppearance(named: .darkAqua))
+        default: applyAppearance?(nil)
+        }
+    }
+
+    func start() {
+        active = true
+        launch = launchPreferences.configuration
+        actions.refresh()
+        refreshSpace()
+    }
+
+    func stop() {
+        active = false
+        settingsOpen = false
+        spaceGeneration &+= 1
+        storage = [:]
+        updateDriveReading()
+    }
+
+    func poll() {
+        // The menu and the dashboard share a single refresh, including when
+        // the window is closed. Storage collection still requires a visible window.
+        actions.refresh()
+        refreshSpace()
+    }
+
+    func select(_ group: DriveGroup, volume: String? = nil) {
+        select(DashboardSelection(disk: group.id, volume: volume))
+    }
+
+    func select(_ next: DashboardSelection?) {
+        // A transient empty selection from List during a refresh must not
+        // discard a still-connected volume or jump to another drive.
+        guard let next, next != sidebarSelection,
+              snapshot.rows.contains(where: {
+                  $0.driveSortKey == next.disk && (next.volume == nil || next.volume == $0.id)
+              }) else { return }
+        sidebarSelection = next
+        updateDriveReading()
+    }
+
+    func rescan() {
+        actions.rescan()
+        refreshSpace()
+        updateDriveReading(force: true)
+    }
+
+    // One reading per visit to a drive. A routine refresh of free space,
+    // including changes on sibling volumes, must not poll the SSD.
+    private func updateDriveReading(force: Bool = false) {
+        let row = active && selectedVolume == nil ? selection?.first : nil
+        let attachment = row.flatMap { storage[$0.id]?.attachment }
+        guard attachment != readingAttachment || (force && attachment != nil && !readingDrive) else { return }
+        driveTask?.cancel()
+        driveTask = nil
+        if attachment != readingAttachment { driveInfo = nil }
+        readingAttachment = attachment
+        guard let row, let attachment else {
+            readingDrive = false
+            return
+        }
+        readingDrive = true
+        driveTask = Task { [weak self] in
+            // Skip intermediate selections when navigating quickly with arrow keys.
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            let result = await Task.detached(priority: .userInitiated) {
+                try? DriveInfo.read(device: row.deviceIdentifier, parent: row.parentWholeDisk, expected: attachment)
+            }.value
+            guard let self, !Task.isCancelled, readingAttachment == attachment else { return }
+            driveInfo = result
+            readingDrive = false
+            driveTask = nil
+        }
+    }
+
+    private static func identities(_ rows: [VolumeStatusRow]) -> [[String]] {
+        rows.map { [$0.id, $0.deviceIdentifier, $0.mountPoint, $0.driveEjectToken] }
+    }
+
+    private func update(_ next: DashboardSnapshot) {
+        let previous = Set(Self.identities(snapshot.rows))
+        let changed = previous != Set(Self.identities(next.rows))
+        snapshot = next
+        guard changed else { return }
+        if !next.rows.contains(where: { $0.driveSortKey == selectedDisk }) {
+            sidebarSelection = groups.first.map { DashboardSelection(disk: $0.id, volume: nil) }
+        } else if let selectedVolume, !next.rows.contains(where: { $0.id == selectedVolume && $0.driveSortKey == selectedDisk }) {
+            sidebarSelection = selectedDisk.map { DashboardSelection(disk: $0, volume: nil) }
+        }
+        spaceGeneration &+= 1
+        let unchanged = Set(Self.identities(next.rows).filter(previous.contains).compactMap(\.first))
+        storage = storage.filter { unchanged.contains($0.key) }
+        updateDriveReading()
+        refreshSpace()
+    }
+
+    private func refreshSpace() {
+        guard active, !readingSpace, !snapshot.rows.isEmpty else { return }
+        readingSpace = true
+        let rows = snapshot.rows
+        let generation = spaceGeneration
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                var metrics: [String: DriveStorage] = [:]
+                for row in rows {
+                    metrics[row.id] = DriveStorage.read(device: row.deviceIdentifier, parent: row.parentWholeDisk,
+                                                        mountPoint: row.mountPoint)
+                }
+                return metrics
+            }.value
+            readingSpace = false
+            guard generation == spaceGeneration else { refreshSpace(); return }
+            if active, storage != result {
+                storage = result
+                updateDriveReading()
             }
-            return lhsFirst.driveSortKey.localizedStandardCompare(rhsFirst.driveSortKey) == .orderedAscending
         }
     }
 
-    private static func subtitle(for row: VolumeStatusRow, count: Int) -> String {
-        let countLabel = count == 1 ? "1 NTFS partition" : "\(count) NTFS partitions"
-        guard !row.parentWholeDisk.isEmpty else {
-            return countLabel
+    func setLaunch(minimized: Bool, enabled: Bool) {
+        do {
+            if minimized { try launchPreferences.setStartMinimized(enabled) }
+            else { try launchPreferences.setStartWithMacEnabled(enabled) }
+        } catch { notice = "Could not update startup settings." }
+        launch = launchPreferences.configuration
+    }
+
+    func openDiskUtility() {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.DiskUtility") else {
+            notice = "Could not open Disk Utility."
+            return
         }
-        return "\(countLabel)"
-    }
-}
-
-private final class DriveGroupView: NSView {
-    init(group: DriveGroup, target: VolumeDashboardWindowController) {
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-
-        let title = NSTextField(labelWithString: group.title)
-        title.font = .systemFont(ofSize: 15, weight: .semibold)
-        title.lineBreakMode = .byTruncatingTail
-        title.maximumNumberOfLines = 1
-        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let subtitle = NSTextField(labelWithString: group.subtitle)
-        subtitle.textColor = .secondaryLabelColor
-        subtitle.lineBreakMode = .byTruncatingTail
-        subtitle.maximumNumberOfLines = 1
-        subtitle.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        let header = NSStackView(views: [title, NSView(), subtitle])
-        header.orientation = .horizontal
-        header.alignment = .centerY
-        header.spacing = 8
-
-        let rows = NSStackView()
-        rows.orientation = .vertical
-        rows.alignment = .width
-        rows.spacing = 6
-        for row in group.rows {
-            rows.addArrangedSubview(VolumeStatusRowView(row: row, target: target))
+        NSWorkspace.shared.openApplication(at: url, configuration: .init()) { [weak self] _, error in
+            if error != nil { Task { @MainActor in self?.notice = "Could not open Disk Utility." } }
         }
-
-        let stack = NSStackView(views: [header, rows])
-        stack.orientation = .vertical
-        stack.alignment = .width
-        stack.spacing = 8
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.setContentCompressionResistancePriority(.required, for: .vertical)
-
-        wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.borderWidth = 1
-        layer?.borderColor = NSColor.separatorColor.cgColor
-        layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-
-        addSubview(stack)
-        let groupMinimumHeight = DashboardLayout.driveGroupHeight(rowCount: group.rows.count)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
-            heightAnchor.constraint(greaterThanOrEqualToConstant: groupMinimumHeight)
-        ])
     }
 
-    required init?(coder: NSCoder) {
-        nil
-    }
-}
-
-private final class VolumeStatusRowView: NSView {
-    init(row: VolumeStatusRow, target: VolumeDashboardWindowController) {
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-
-        let chip = NSView()
-        chip.wantsLayer = true
-        chip.layer?.cornerRadius = 5
-        chip.layer?.backgroundColor = row.statusColor.nsColor.cgColor
-        chip.translatesAutoresizingMaskIntoConstraints = false
-
-        let title = NSTextField(labelWithString: row.displayName)
-        title.font = .systemFont(ofSize: 14, weight: .semibold)
-        title.lineBreakMode = .byTruncatingTail
-        title.maximumNumberOfLines = 1
-        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let detail = NSTextField(labelWithString: row.modeLabel)
-        detail.textColor = .secondaryLabelColor
-        detail.lineBreakMode = .byTruncatingTail
-        detail.maximumNumberOfLines = 1
-        detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let reason = NSTextField(labelWithString: Self.compactReason(row.reasonLabel))
-        reason.textColor = .tertiaryLabelColor
-        reason.lineBreakMode = .byTruncatingTail
-        reason.maximumNumberOfLines = 1
-        reason.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let textStack = NSStackView(views: row.reasonLabel.isEmpty ? [title, detail] : [title, detail, reason])
-        textStack.orientation = .vertical
-        textStack.alignment = .leading
-        textStack.spacing = 2
-        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        textStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let statusButton = row.isFixEnabled
-            ? VolumeRowButton(title: row.fixButtonTitle, target: target, action: #selector(VolumeDashboardWindowController.handleFix(_:)), row: row)
-            : VolumeRowButton(title: "Healthy", target: nil, action: nil, row: row)
-        statusButton.isEnabled = row.isFixEnabled
-        statusButton.bezelStyle = .rounded
-
-        let openButton = VolumeRowButton(title: "Open in Finder", target: target, action: #selector(VolumeDashboardWindowController.handleOpenInFinder(_:)), row: row)
-        openButton.isEnabled = !row.mountPoint.isEmpty
-        openButton.bezelStyle = .rounded
-
-        let ejectButton = VolumeRowButton(title: "Unmount", target: target, action: #selector(VolumeDashboardWindowController.handleEject(_:)), row: row)
-        ejectButton.isEnabled = !row.mountPoint.isEmpty
-        ejectButton.bezelStyle = .rounded
-
-        let detailsButton = VolumeRowButton(title: "Details", target: target, action: #selector(VolumeDashboardWindowController.handleDetails(_:)), row: row)
-        detailsButton.bezelStyle = .rounded
-
-        let buttons = NSStackView(views: [statusButton, openButton, ejectButton, detailsButton])
-        buttons.orientation = .horizontal
-        buttons.alignment = .centerY
-        buttons.spacing = 6
-        buttons.setContentCompressionResistancePriority(.required, for: .horizontal)
-        buttons.setContentHuggingPriority(.required, for: .horizontal)
-
-        let body = NSStackView(views: [chip, textStack, NSView(), buttons])
-        body.orientation = .horizontal
-        body.alignment = .centerY
-        body.spacing = 10
-        body.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
-        body.translatesAutoresizingMaskIntoConstraints = false
-
-        addSubview(body)
-        NSLayoutConstraint.activate([
-            chip.widthAnchor.constraint(equalToConstant: 10),
-            chip.heightAnchor.constraint(equalToConstant: 10),
-            statusButton.widthAnchor.constraint(equalToConstant: DashboardLayout.statusButtonWidth),
-            openButton.widthAnchor.constraint(equalToConstant: DashboardLayout.openButtonWidth),
-            ejectButton.widthAnchor.constraint(equalToConstant: DashboardLayout.ejectButtonWidth),
-            detailsButton.widthAnchor.constraint(equalToConstant: DashboardLayout.detailsButtonWidth),
-            body.leadingAnchor.constraint(equalTo: leadingAnchor),
-            body.trailingAnchor.constraint(equalTo: trailingAnchor),
-            body.topAnchor.constraint(equalTo: topAnchor),
-            body.bottomAnchor.constraint(equalTo: bottomAnchor),
-            heightAnchor.constraint(greaterThanOrEqualToConstant: DashboardLayout.volumeRowMinHeight)
-        ])
-    }
-
-    required init?(coder: NSCoder) {
-        nil
-    }
-}
-
-private final class VolumeRowButton: NSButton {
-    let row: VolumeStatusRow?
-
-    init(title: String, target: AnyObject?, action: Selector?, row: VolumeStatusRow) {
-        self.row = row
-        super.init(frame: .zero)
-        self.title = title
-        self.target = target
-        self.action = action
-    }
-
-    required init?(coder: NSCoder) {
-        self.row = nil
-        super.init(coder: coder)
-    }
-}
-
-private extension VolumeStatusRowView {
-    static func compactReason(_ reason: String) -> String {
-        let singleLine = reason
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard singleLine.count > DashboardLayout.compactMessageLimit else {
-            return singleLine
-        }
-
-        let endIndex = singleLine.index(singleLine.startIndex, offsetBy: DashboardLayout.compactMessageLimit)
-        return "\(singleLine[..<endIndex])..."
-    }
-}
-
-private enum DashboardLayout {
-    static let windowWidth: CGFloat = 720
-    static let windowHeight: CGFloat = 460
-    static let windowMinWidth: CGFloat = 600
-    static let windowMinHeight: CGFloat = 340
-    static let windowMaxWidth: CGFloat = 900
-    static let windowMaxHeight: CGFloat = 680
-    static let compactMessageLimit = 140
-    static let groupVerticalPadding: CGFloat = 20
-    static let groupHeaderHeight: CGFloat = 20
-    static let groupHeaderRowSpacing: CGFloat = 8
-    static let driveGroupSpacing: CGFloat = 8
-    static let emptyRowsHeight: CGFloat = 28
-    static let volumeRowMinHeight: CGFloat = 60
-    static let volumeRowSpacing: CGFloat = 6
-    static let statusButtonWidth: CGFloat = 76
-    static let openButtonWidth: CGFloat = 116
-    static let ejectButtonWidth: CGFloat = 72
-    static let detailsButtonWidth: CGFloat = 78
-
-    static func documentHeight(for groups: [DriveGroup]) -> CGFloat {
-        guard !groups.isEmpty else {
-            return emptyRowsHeight
-        }
-
-        let groupsHeight = groups.reduce(CGFloat(0)) { total, group in
-            total + driveGroupHeight(rowCount: group.rows.count)
-        }
-        return groupsHeight + (CGFloat(max(0, groups.count - 1)) * driveGroupSpacing)
-    }
-
-    static func driveGroupHeight(rowCount: Int) -> CGFloat {
-        groupVerticalPadding
-            + groupHeaderHeight
-            + groupHeaderRowSpacing
-            + (CGFloat(rowCount) * volumeRowMinHeight)
-            + (CGFloat(max(0, rowCount - 1)) * volumeRowSpacing)
-    }
-}
-
-private extension VolumeStatusColor {
-    var nsColor: NSColor {
-        switch self {
-        case .green:
-            return .systemGreen
-        case .yellow:
-            return .systemYellow
-        case .red:
-            return .systemRed
-        case .gray:
-            return .systemGray
+    func mountAll(_ group: DriveGroup) {
+        let targets = group.mountCandidates
+        guard mountingGroup == nil, let token = group.attachmentToken, targets.count > 1 else { return }
+        mountProgress = (group.id, 1, targets.count)
+        bulkTask = Task { [weak self] in
+            defer { self?.mountProgress = nil; self?.bulkTask = nil }
+            for (index, target) in targets.enumerated() {
+                guard let self, !Task.isCancelled,
+                      let live = groups.first(where: { $0.id == group.id }), live.attachmentToken == token,
+                      !live.rows.contains(where: { $0.activity != nil }),
+                      let current = live.rows.first(where: { $0.id == target.id }),
+                      current.deviceIdentifier == target.deviceIdentifier, current.readyForBulkMount else { return }
+                mountProgress = (group.id, index + 1, targets.count)
+                actions.toggleMount(row: current)
+                // Wait for the post-action snapshot before issuing another mount.
+                repeat {
+                    try? await Task.sleep(for: .milliseconds(1100))
+                    guard !Task.isCancelled, let row = snapshot.rows.first(where: { $0.id == target.id }),
+                          row.deviceIdentifier == target.deviceIdentifier, row.parentWholeDisk == group.id,
+                          row.driveEjectToken == token, row.actionFailure == nil else { return }
+                    if row.activity == nil {
+                        guard row.modeRawValue == VolumeMode.readWrite.rawValue, !row.mountPoint.isEmpty else { return }
+                        break
+                    }
+                } while true
+            }
         }
     }
 }

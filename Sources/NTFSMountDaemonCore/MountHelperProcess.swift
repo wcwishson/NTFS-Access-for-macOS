@@ -667,11 +667,29 @@ public enum MountHelperProcess {
         return 74
     }
 
-    private static func makeActiveWorkerOptionVerifier(
+    // ntfs-3g can daemonize before macFUSE attaches to the directory. If
+    // we return success then, Disk Arbitration tells Finder to bookmark a
+    // directory on the parent filesystem. Check the kernel directly here.
+    // Calling Disk Arbitration again would wait on this very mount request.
+    static func mountIsVisible(deviceIdentifier: String, mountPoint: String) -> Bool {
+        var info = statfs()
+        guard statfs(mountPoint, &info) == 0,
+              let mount = try? MountedFilesystemFingerprint(stat: info),
+              mount.target == mountPoint,
+              mount.source == "/dev/" + deviceIdentifier,
+              mount.filesystemType == "macfuse" else { return false }
+        var root = stat()
+        return lstat(mountPoint, &root) == 0
+            && (root.st_mode & S_IFMT) == S_IFDIR
+            && root.st_dev == mount.fsid0
+    }
+
+    static func makeActiveWorkerOptionVerifier(
         ntfs3gPath: String,
         commandRunner: @escaping ShellCommandRunner = Shell.run,
         processExecutableResolver: @escaping (Int32) -> String? = defaultProcessExecutable,
-        processArgumentsResolver: @escaping (Int32) -> [String]? = defaultProcessArguments
+        processArgumentsResolver: @escaping (Int32) -> [String]? = defaultProcessArguments,
+        mountReady: @escaping (String, String) -> Bool = mountIsVisible
     ) -> (String, String, [String]) -> Bool {
         { deviceIdentifier, mountPoint, expectedOptions in
             let deadline = DispatchTime.now().uptimeNanoseconds
@@ -697,12 +715,13 @@ public enum MountHelperProcess {
                         }
 
                     if matchingArguments.count == 1 {
-                        return activeWorkerOptionsMatch(
+                        guard activeWorkerOptionsMatch(
                             processArguments: matchingArguments[0],
                             expectedDeviceIdentifier: deviceIdentifier,
                             mountPoint: mountPoint,
                             expectedOptions: expectedOptions
-                        )
+                        ) else { return false }
+                        if mountReady(deviceIdentifier, mountPoint) { return true }
                     }
                     if matchingArguments.count > 1 {
                         return false

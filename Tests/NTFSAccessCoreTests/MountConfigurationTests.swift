@@ -2,6 +2,17 @@
 import XCTest
 
 final class MountConfigurationTests: XCTestCase {
+    func testFinderLabelsPreserveSpacesAndUnicodeWithoutInjectingMountOptions() {
+        let user = ConsoleUser(uid: 501, gid: 20)
+        let config = MountConfiguration()
+        for (raw, expected) in [("Photo 图集", "Photo 图集"), ("One,two\\three", "One_two_three"),
+                                ("a/../b:c\nro", "a_.._b_c_ro"), ("..", "NTFS-Volume")] {
+            let options = config.readWriteOptionSets(user: user, volumeName: raw)[0]
+            XCTAssertTrue(options.contains("volname=" + expected), options.description)
+            XCTAssertFalse(options.joined(separator: ",").split(separator: ",").contains("ro"))
+        }
+    }
+
     func testSanitizeVolumeName() {
         let config = MountConfiguration()
         XCTAssertEqual(config.sanitizeVolumeName("My:Drive*2026"), "My_Drive_2026")

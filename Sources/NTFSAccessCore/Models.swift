@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import NTFSAccessShared
 
-public enum MacFUSEReadiness: String, Equatable, Sendable {
+public enum MacFUSEReadiness: String, Equatable, Sendable, Encodable {
     case notInstalled = "not_installed"
     case installedNotLoaded = "installed_not_loaded"
     case restartRequired = "restart_required"
@@ -11,7 +11,7 @@ public enum MacFUSEReadiness: String, Equatable, Sendable {
     case ready
 }
 
-public struct DependencyReport {
+public struct DependencyReport: Encodable {
     public let operatingSystem: String
     public let architecture: String
     public let ntfs3gPath: String?
@@ -546,7 +546,7 @@ public struct ManagedVolumeState {
         )
     }
 
-    public func toDTO() -> VolumeStateDTO {
+    public func toDTO(driveEjectToken: String = "") -> VolumeStateDTO {
         VolumeStateDTO(
             deviceIdentifier: deviceIdentifier,
             stableIdentity: stableIdentity,
@@ -557,7 +557,8 @@ public struct ManagedVolumeState {
             isExternal: isExternal,
             mode: mode,
             reason: reason,
-            lastTransitionAt: lastTransitionAt
+            lastTransitionAt: lastTransitionAt,
+            driveEjectToken: driveEjectToken
         )
     }
 }

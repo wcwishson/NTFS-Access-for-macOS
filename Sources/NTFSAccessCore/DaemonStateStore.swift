@@ -69,7 +69,9 @@ public final class DaemonStateStore {
 
             var map: [String: VolumeStateDTO] = [:]
             for volume in result.volumes {
-                map[volume.stableIdentity] = volume.toDTO()
+                let target = volume.isExternal && !volume.parentWholeDisk.isEmpty
+                    ? DriveEjectTarget.resolve(volume.deviceIdentifier, volume.parentWholeDisk) : nil
+                map[volume.stableIdentity] = volume.toDTO(driveEjectToken: target?.token ?? "")
             }
 
             guard !(equivalentServiceState(previousServiceState, to: nextServiceState)
@@ -112,6 +114,7 @@ public final class DaemonStateStore {
                   left.stableIdentity == right.stableIdentity,
                   left.parentWholeDisk == right.parentWholeDisk,
                   left.parentWholeDiskName == right.parentWholeDiskName,
+                  left.driveEjectToken == right.driveEjectToken,
                   left.volumeName == right.volumeName,
                   left.mountPoint == right.mountPoint,
                   left.isExternal == right.isExternal,

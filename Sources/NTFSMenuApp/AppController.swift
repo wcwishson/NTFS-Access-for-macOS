@@ -1,3 +1,4 @@
+import NTFSAccessControl
 import AppKit
 import Foundation
 import NTFSAccessShared
@@ -27,9 +28,10 @@ private struct ServiceStateSnapshot: Sendable {
 final class AppController: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private let statusMenu = NSMenu()
-    private let xpcClient = XPCClient()
+    private lazy var applicationMenu = DashboardMenu(model: dashboard)
+    private var updateTimer: Timer?
     private var pollTimer: Timer?
-    private var statusRequestInFlight = false
+    private var dashboard: DriveDashboard { dashboardWindowController.dashboard }
     private var lastHealth: ServiceHealth?
     private var lastKnownNotificationsEnabled = true
     private var shouldShowDashboardOnNextActivation = false
@@ -47,9 +49,15 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        applicationMenu.install()
         configureMenu()
         configureStatusItem()
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(reloadPreferences),
+            name: DashboardPreferences.changed, object: nil)
         startPolling()
+        checkIfDue()
+        updateTimer = Timer.scheduledTimer(timeInterval: 6 * 3600, target: self,
+                                           selector: #selector(checkIfDue), userInfo: nil, repeats: true)
 
         if shouldShowDashboardAfterLaunch() {
             showDashboardWindow()
@@ -58,6 +66,8 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         pollTimer?.invalidate()
+        updateTimer?.invalidate()
+        DistributedNotificationCenter.default().removeObserver(self)
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -91,18 +101,78 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func configureMenu() {
-        let quitItem = NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q")
+        statusMenu.removeAllItems()
+        let t = dashboardWindowController.words
+        let show = NSMenuItem(title: "NTFS Access", action: #selector(showDashboardWindow), keyEquivalent: "")
+        show.target = self
+        statusMenu.addItem(show)
+        statusMenu.autoenablesItems = false
+        if !dashboard.snapshot.rows.isEmpty { statusMenu.addItem(.separator()) }
+        for row in dashboard.snapshot.rows {
+            let label = row.activity?.rawValue ?? row.mountButtonTitle
+            let button = NSMenuItem(title: t(label) + " " + row.displayName + " (" + row.deviceIdentifier + ")",
+                                    action: #selector(toggleVolume(_:)), keyEquivalent: "")
+            button.target = self
+            button.representedObject = row
+            button.isEnabled = row.canToggleMount && dashboard.mountingGroup != row.driveSortKey
+            button.toolTip = row.guidance(t)
+            statusMenu.addItem(button)
+        }
+        statusMenu.addItem(.separator())
+        let theme = NSMenuItem(title: t("Appearance"), action: nil, keyEquivalent: "")
+        let choices = NSMenu()
+        for (value, title) in [("system", "Follow macOS"), ("light", "Light"), ("dark", "Dark")] {
+            let choice = NSMenuItem(title: t(title), action: #selector(changeTheme(_:)), keyEquivalent: "")
+            choice.representedObject = value
+            choice.target = self
+            choice.state = dashboard.theme == value ? .on : .off
+            choices.addItem(choice)
+        }
+        theme.submenu = choices
+        statusMenu.addItem(theme)
+        let updateName = dashboard.availableVersion.map { t("View update") + " " + $0 }
+            ?? t(dashboard.checking ? "Checking…" : "Check for updates")
+        let updates = NSMenuItem(title: updateName, action: #selector(manualUpdate), keyEquivalent: "")
+        updates.isEnabled = !dashboard.checking
+        updates.toolTip = dashboard.checkStatus.map { t($0) }
+        updates.target = self
+        statusMenu.addItem(updates)
+        let disks = NSMenuItem(title: t("Disk Utility"), action: #selector(openDiskUtility), keyEquivalent: "")
+        disks.target = self
+        statusMenu.addItem(disks)
+        statusMenu.addItem(.separator())
+        let quitItem = NSMenuItem(title: t("Quit"), action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
         statusMenu.addItem(quitItem)
     }
 
+    @objc private func reloadPreferences() { dashboard.reloadPreferences() }
+    @objc private func checkIfDue() { dashboard.checkForUpdates() }
+    @objc private func manualUpdate() {
+        if dashboard.availableVersion != nil { dashboard.openProject(releases: true) }
+        else { dashboard.checkForUpdates(manual: true) }
+    }
+
+    @objc private func changeTheme(_ sender: NSMenuItem) {
+        if let value = sender.representedObject as? String { dashboard.theme = value }
+    }
+
+    @objc private func toggleVolume(_ sender: NSMenuItem) {
+        guard let row = sender.representedObject as? VolumeStatusRow, dashboard.mountingGroup != row.driveSortKey else { return }
+        dashboard.actions.toggleMount(row: row)
+    }
+
     private func startPolling() {
-        pollState()
+        dashboard.actions.onServiceChange = { [weak self] dto, error in
+            if let dto { self?.applySnapshot(ServiceStateSnapshot(dto: dto)) }
+            else { self?.applyUnavailable(errorMessage: error) }
+        }
+        dashboard.poll()
         pollTimer = Timer.scheduledTimer(timeInterval: 2, target: self, selector: #selector(handleTimerTick), userInfo: nil, repeats: true)
     }
 
     @objc private func handleTimerTick() {
-        pollState()
+        dashboard.poll()
     }
 
     @objc private func handleStatusItemClick(_ sender: Any?) {
@@ -125,12 +195,17 @@ final class AppController: NSObject, NSApplicationDelegate {
             return
         }
 
+        configureMenu()
         statusItem.menu = statusMenu
         button.performClick(nil)
         statusItem.menu = nil
     }
 
-    private func showDashboardWindow() {
+    @objc private func openDiskUtility() {
+        dashboardWindowController.openDiskUtility()
+    }
+
+    @objc private func showDashboardWindow() {
         shouldShowDashboardOnNextActivation = false
         NSApp.setActivationPolicy(.regular)
         dashboardWindowController.showWindow(nil)
@@ -161,29 +236,6 @@ final class AppController: NSObject, NSApplicationDelegate {
         NSApplication.shared.terminate(nil)
     }
 
-    private func pollState() {
-        guard !statusRequestInFlight else {
-            return
-        }
-        statusRequestInFlight = true
-
-        xpcClient.getServiceState { [weak self] result in
-            Task { @MainActor [weak self] in
-                guard let self else {
-                    return
-                }
-                self.statusRequestInFlight = false
-
-                switch result {
-                case .success(let dto):
-                    self.applySnapshot(ServiceStateSnapshot(dto: dto))
-                case .failure(let error):
-                    self.applyUnavailable(errorMessage: error.localizedDescription)
-                }
-            }
-        }
-    }
-
     private func applyUnavailable(errorMessage: String) {
         let snapshot = ServiceStateSnapshot(
             health: .unavailable,
@@ -200,6 +252,10 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func applySnapshot(_ snapshot: ServiceStateSnapshot) {
         let health = snapshot.health
         lastKnownNotificationsEnabled = snapshot.notificationsEnabled
+        let t = dashboard.words
+        let count = snapshot.managedVolumeCount
+        let title = health == .healthy ? t("Service active") : t("Needs attention")
+        statusItem?.button?.toolTip = "NTFS Access · \(title) · \(t("Volumes")) \(count)"
         statusItem?.button?.image = icons[health] ?? icons[.error]
 
         if health != lastHealth, snapshot.notificationsEnabled {
@@ -232,6 +288,16 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func notificationBody(for health: ServiceHealth, snapshot: ServiceStateSnapshot) -> String {
+        let t = dashboardWindowController.words
+        if t.code != "en" {
+            switch health {
+            case .healthy: return t("Service active")
+            case .warning: return t("Keep the drive connected until ejection finishes.")
+            case .degradedReadOnly: return t("Read-only fallback")
+            case .unavailable: return t("Service unavailable")
+            case .error: return t("Needs attention")
+            }
+        }
         switch health {
         case .warning:
             return snapshot.lastWarning.isEmpty

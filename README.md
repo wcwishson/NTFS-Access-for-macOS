@@ -1,98 +1,92 @@
 # NTFS Access for macOS
 
-Read and write files on a Windows NTFS drive directly in Finder. NTFS Access lets you copy files back to a supported drive without reformatting it. Open the menu bar dashboard to check which partitions are writable or to eject the drive.
+Plug a Windows NTFS drive into your Mac and open it in **Finder**. On supported external drives, you can drag files both ways, rename folders and save changes straight to the drive. Your existing files stay in place. You don’t need to reformat the drive.
 
-**[Download the free installer](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/latest)** · Apple silicon · macOS 13 or later · Requires [macFUSE](https://macfuse.github.io)
+**[Download NTFS Access for macOS](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/latest)** · Apple silicon · macOS 13 or later · Free
 
-Choose **`NTFSAccess-installer.pkg`**. Review the [requirements](#requirements) before installing. If Windows left the drive hibernated or marked it as unsafe, NTFS Access keeps it read-only.
+English · [العربية](docs/lang/README.ar.md) · [中文](docs/lang/README.zh.md) · [Français](docs/lang/README.fr.md) · [Русский](docs/lang/README.ru.md) · [Español](docs/lang/README.es.md)
 
-Using a Mac drive on a Windows PC instead? See [APFS Access for Windows](https://github.com/wcwishson/APFS-Access-For-Windows).
+![The sample drive Portable SSD in NTFS Access, with Projects selected and ready to use in Finder](docs/images/window.png)
 
-The app bundle inside the package is ad-hoc signed. The installer package is unsigned and not notarized because the project does not yet use an Apple Developer ID. macOS may show security or privacy prompts during installation.
+Choose **`NTFSAccess-installer.pkg`**. You’ll also need [macFUSE](https://macfuse.github.io/). If it’s already installed and working, you can skip that step.
 
-## Requirements
+Using a Mac drive on a Windows PC? See [APFS Access for Windows](https://github.com/wcwishson/APFS-Access-For-Windows).
 
-- Apple Silicon Mac
-- macOS 13 or newer
-- macFUSE installed and approved in System Settings
-- Administrator password for installation
-- Full Disk Access enabled for `NTFS Access.app`
+## Quick Start
 
-NTFS Access relies on macFUSE because macOS does not provide a public built-in way for third-party apps to mount NTFS volumes as writable filesystems. NTFS Access uses macFUSE plus a bundled `ntfs-3g` toolchain for the filesystem layer, then adds macOS integration, safety checks, a dashboard, installer support, and recovery controls.
+1. Back up important files. If you’re upgrading, finish any transfers and eject your NTFS drives first.
+2. Install [macFUSE](https://macfuse.github.io/) if needed. Follow the macOS approval prompts and restart if asked.
+3. Open **`NTFSAccess-installer.pkg`** in Finder and approve the installation with an administrator account. The package includes the menu bar app, background service and Disk Utility formatter.
+4. In **System Settings > Privacy & Security > Full Disk Access**, enable **NTFS Access**. Check this again after upgrading.
+5. Connect your drive. Click the NTFS Access icon in the menu bar and select a volume under the drive’s name.
+6. When you see green **Read/write**, click **Open**. The volume also appears under **Locations** in Finder.
 
-## Install
+**About macOS approval** · The app is locally signed. The installer is unsigned and has not been notarized by Apple. macOS may block it or ask for approval. Use the installer from this project’s release page and check its SHA-256 there.
 
-1. Install macFUSE from [macfuse.github.io](https://macfuse.github.io) and approve it if macOS asks.
-2. Download `NTFSAccess-installer.pkg` from Releases.
-3. Before upgrading, eject your NTFS drives. Open the package in Finder and follow the installer.
-4. Open System Settings -> Privacy & Security -> Full Disk Access.
-5. Enable Full Disk Access for `NTFS Access.app`.
-6. Reconnect the drive or click `Fix` in the NTFS Access dashboard. Check for read/write access before saving files.
+## What You Should See
 
-## Use
+On macOS 26 and later, the dashboard uses Liquid Glass. Earlier versions use standard macOS controls.
 
-- Plug in an NTFS drive and wait a few seconds.
-- Click the NTFS Access menu bar icon to open the `NTFS Drives` dashboard.
-- Use `Start with this Mac` to choose whether NTFS Access opens automatically when you log in.
-- Turn on `Start minimized` to hide the dashboard at login and keep the menu bar icon available. This also enables `Start with this Mac`. Turning off `Start with this Mac` clears both settings.
-- Use Finder normally when a partition is shown as read/write.
-- Click `Fix` on a non-green partition after granting Full Disk Access or reconnecting a drive.
-- Click `Eject` before unplugging a partition.
+In the example above, **Portable SSD** is the drive. **Projects** and **Archive** are the two volumes on it. Projects is ready to use, while Archive is ejected. You can mount Archive without interrupting work on Projects.
 
-Disk Utility can erase a test drive or partition as `Windows NT File System (NTFS Access)`. NTFS Access cannot resize partitions in Disk Utility. Its command-line partition tool supports previews only.
+- **Select the drive** to see its connection, partition map, USB version and link speed. Some drives also report SMART health, temperature, estimated life remaining and lifetime reads and writes. A USB enclosure may hide some readings. Actual file transfers can be slower than the link speed.
+- **Select a volume** to see used and available space, format, device name, allocation unit and mount point. Click **Open** to go there in Finder.
+- **Use the toolbar** to rescan (⌘R), open Disk Utility or change Settings (⌘,). On macOS 14 or later the **Sidebar** button stays beside the window controls. Press **⌃⌘S** to hide or show the sidebar on all supported versions.
 
-## Safety
+| Status | What to do |
+| --- | --- |
+| 🟢 Read/write | Open, copy, rename and save files in Finder. |
+| 🟡 Read-only or warning | Read the message. If the drive is read-only, you can still copy files off it. |
+| 🔴 Needs attention | Check the explanation. Use **Fix** when offered, or follow the Windows or macOS instructions. |
+| ⚪ Scanning or ejected | Wait for the scan, or click **Mount** to bring back an ejected volume. |
 
-- Keep backups of important drives.
-- Do not test formatting or partitioning on a drive that contains data you care about.
-- If NTFS Access detects an unsafe NTFS state, such as a dirty or hibernated Windows volume, it keeps the drive read-only instead of forcing writes.
-- Because this build is not Developer ID signed or notarized, reinstalling a rebuilt package can make macOS ask for privacy approval again.
+### In Your Language
 
-## Included Tools
+Open **Settings > Language** to choose English, Arabic, Chinese, French, Russian or Spanish. The app follows macOS by default. Changing the language leaves your drive and file names alone.
 
-- Menu bar dashboard with physical-drive grouping and per-partition status
-- Dashboard startup controls for opening at login and starting minimized
-- Per-partition `Fix`, rescan, reveal, and eject controls
-- Automatic NTFS scan and remount service
-- Read-only fallback preservation when writable takeover is unsafe or blocked
-- Disk Utility formatter bundle for `Windows NT File System (NTFS Access)`
-- Bundled NTFS toolchain
-- Diagnostic command-line tool at `/usr/local/bin/ntfsaccessctl`
-- Installer and uninstaller
+<p>
+  <a href="docs/lang/README.ar.md"><img src="docs/images/window-ar.png" width="48%" alt="NTFS Access in Arabic"></a>
+  <a href="docs/lang/README.zh.md"><img src="docs/images/window-zh.png" width="48%" alt="NTFS Access in Chinese"></a>
+  <a href="docs/lang/README.fr.md"><img src="docs/images/window-fr.png" width="48%" alt="NTFS Access in French"></a>
+  <a href="docs/lang/README.ru.md"><img src="docs/images/window-ru.png" width="48%" alt="NTFS Access in Russian"></a>
+</p>
 
-## Command-Line Checks
+Choose **Appearance** for light, dark or automatic mode. **Show tips** explains controls as you point to them. Turn on **Start with this Mac** to open NTFS Access when you sign in. **Start minimized** leaves just the menu bar icon.
 
-```bash
-ntfsaccessctl doctor
-ntfsaccessctl status
-ntfsaccessctl list-volumes
-ntfsaccessctl scan-now --wait
-```
+## Everyday Use
 
-To retry mounting a partition, check its current device identifier with `ntfsaccessctl list-volumes` and substitute it for `diskXsY` below.
+### Working in Finder
 
-```bash
-ntfsaccessctl repair-volume --device diskXsY
-```
+Create folders, move photos, edit documents and rename a writable volume in Finder. Closing the dashboard keeps the menu bar icon available. Right-click it for mount, eject, appearance and update commands. Quitting the menu app leaves mounted volumes and ongoing transfers available.
 
-## Build From Source
+### Ejecting and Reconnecting
 
-Source builds require Swift 6.2 or later, macFUSE, and the managed NTFS toolchain.
+- **Eject** affects the selected partition. The same button becomes **Mount**. A volume you eject in Finder stays ejected through a rescan.
+- **Mount All** appears when at least two NTFS volumes on one drive are ready to mount. It skips volumes that are already mounted or need attention.
+- **Eject All** appears on drives with multiple data partitions. It ejects the whole device, including partitions in other formats. Save your work, close files and wait for copies to finish. Before unplugging, check that every volume has disappeared from Finder.
 
-```bash
-./scripts/bootstrap_ntfs_toolchain.sh --install-build-deps
-sudo ./scripts/bootstrap_ntfs_toolchain.sh
-./scripts/package_pkg.sh
-```
+### Formatting a Drive
 
-The installer appears at the following path.
+To prepare an empty external drive for Windows, click **Disk Utility**, select the intended drive or partition, then choose **Erase > Windows NT File System (NTFS Access)**. Check its name and capacity before confirming. **Erase deletes everything on the selected target.** If you only want to copy files to an existing NTFS volume, open it in Finder instead.
 
-```text
-dist/NTFSAccess-installer.pkg
-```
+Disk Utility can’t shrink an NTFS volume with this release. Free space inside a volume still belongs to it. The command-line partition tool only previews changes.
 
-## Uninstall
+## Updates & Privacy
 
-```bash
-sudo /Library/Application\ Support/NTFSAccess/uninstall.sh
-```
+**Check GitHub weekly** is on by default. The update check asks GitHub for the latest release without including drive details, filenames or logs. Turn it off in **Settings** to stay offline. **Check for updates** checks immediately, and **View update** opens GitHub so you can download and install the new version yourself.
+
+## Troubleshooting
+
+- **Missing from Finder?** Click **Rescan** and check **Finder > Settings > Sidebar > External disks**. If the volume is mounted, **Open** takes you there directly.
+- **Read-only after using Windows?** A hibernated or unsafe volume can prevent writing. Follow the app’s message, then safely eject the drive in Windows before reconnecting it.
+- **Drive in use?** Leave it connected. Close files, wait for transfers to finish and try ejecting again. Check the remaining volumes if some have already disappeared.
+- **Older Mac files won’t copy?** Some very small resource forks need to be preserved in an archive. Create a ZIP on the Mac first. NTFS Access treats file names as case-sensitive.
+- **Still stuck?** Open **Settings > Problem report**. Review it before copying it to [GitHub Issues](https://github.com/wcwishson/NTFS-Access-for-macOS/issues). The report leaves out drive names and file paths. Issues are public, so leave personal details out of your message.
+
+If NTFS Access helped you, [give it a star on GitHub](https://github.com/wcwishson/NTFS-Access-for-macOS) to help other Mac users find it.
+
+---
+
+## Command Line & Developer Notes
+
+Run `ntfsaccessctl dashboard --json` to see connected volumes and available actions. The [command guide](docs/command-line.md) covers scripts, agents, building from source and uninstalling.

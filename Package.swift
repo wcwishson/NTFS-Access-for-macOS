@@ -17,12 +17,13 @@ let package = Package(
         .executable(name: "newfs_ntfsaccess", targets: ["newfs_ntfsaccess"])
     ],
     targets: [
+        .target(name: "CNVMeInfo"),
         .target(
             name: "NTFSAccessShared"
         ),
         .target(
             name: "NTFSAccessCore",
-            dependencies: ["NTFSAccessShared"],
+            dependencies: ["NTFSAccessShared", "CNVMeInfo"],
             linkerSettings: [
                 .linkedFramework("DiskArbitration"),
                 .linkedFramework("IOKit"),
@@ -44,13 +45,17 @@ let package = Package(
             name: "mount_ntfsaccess",
             dependencies: ["NTFSMountDaemonCore"]
         ),
-        .executableTarget(
-            name: "ntfsaccessctl",
+        .target(
+            name: "NTFSAccessControl",
             dependencies: ["NTFSAccessCore", "NTFSAccessShared"]
         ),
         .executableTarget(
+            name: "ntfsaccessctl",
+            dependencies: ["NTFSAccessControl", "NTFSAccessCore", "NTFSAccessShared"]
+        ),
+        .executableTarget(
             name: "NTFSMenuApp",
-            dependencies: ["NTFSMountDaemonCore", "NTFSAccessCore", "NTFSAccessShared"],
+            dependencies: ["NTFSAccessControl", "NTFSMountDaemonCore", "NTFSAccessCore", "NTFSAccessShared"],
             exclude: ["Resources"]
         ),
         .executableTarget(
@@ -59,7 +64,7 @@ let package = Package(
         ),
         .testTarget(
             name: "NTFSAccessCoreTests",
-            dependencies: ["NTFSAccessCore", "NTFSAccessShared", "NTFSMountDaemonCore"]
+            dependencies: ["NTFSAccessControl", "NTFSAccessCore", "NTFSAccessShared", "NTFSMountDaemonCore"]
         )
     ]
 )

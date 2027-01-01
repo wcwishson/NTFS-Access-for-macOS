@@ -63,6 +63,11 @@ public final class NTFSOrchestrator {
     private var confirmedWritableNTFSAccessDevices: Set<String> = []
     private var transientManagedMountProbeFailures: Set<String> = []
     private var userEjectedStableIdentities: Set<String> = []
+    private static let partitionEjectedReason = "User ejected this partition. Click Mount to use it again."
+    private static let driveEjectedReason = "User ejected this drive. Reconnect it or click Mount to use it again."
+    var resolveEjectTarget: (String, String) -> DriveEjectTarget? = DriveEjectTarget.resolve
+    var ejectPhysicalDrive: (DriveEjectTarget, () throws -> Void) throws -> Void = MountedFilesystemUnmounter.ejectPhysicalDrive
+    let driveEjections: DriveEjectionTracker
     private var lastSuccessfulWriteProbeAt: [String: Date] = [:]
     private var nativeReadOnlyProbeCache: [String: NativeReadOnlyProbeCacheEntry] = [:]
     private var cachedDependencyReport: DependencyReport?
@@ -89,8 +94,12 @@ public final class NTFSOrchestrator {
         registeredMountFailureCooldown: TimeInterval = 600,
         ejectConfirmationTimeout: TimeInterval = 3,
         ejectConfirmationPollInterval: TimeInterval = 0.25,
+        attachmentIdentity: ((String) -> String?)? = nil,
         sleep: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
     ) {
+        self.driveEjections = DriveEjectionTracker(
+            attachmentIdentity: attachmentIdentity ?? PhysicalDriveIdentity.attachmentIdentity(for:)
+        )
         self.scanner = scanner
         self.probe = probe
         self.mounter = mounter
@@ -218,7 +227,9 @@ public final class NTFSOrchestrator {
         scanner.invalidateInventoryCache()
         invalidateDependencyReportCache()
         invalidateMountObservationCache()
-        clearTracking(for: knownState(for: stableIdentity)?.stableIdentity ?? stableIdentity)
+        let state = knownState(for: stableIdentity)
+        if let state { driveEjections.resume(state.deviceIdentifier) }
+        clearTracking(for: state?.stableIdentity ?? stableIdentity)
     }
 
     private func clearTracking(for id: String) {
@@ -239,6 +250,58 @@ public final class NTFSOrchestrator {
         nextRegisteredMountAttemptAt.removeAll()
         invalidateDependencyReportCache()
         invalidateMountObservationCache()
+    }
+
+    enum DriveEjectOutcome { case rejected, failed, ejected }
+
+    func ejectDrive(stableIdentity: String, token: String) -> (state: ReconcileResult, outcome: DriveEjectOutcome) {
+        guard let mounter, let anchor = knownStates[stableIdentity], anchor.isExternal,
+              let drive = resolveEjectTarget(anchor.deviceIdentifier, anchor.parentWholeDisk),
+              !token.isEmpty, drive.token == token else {
+            return (knownResult(.error, "This drive changed or is no longer available. Rescan before ejecting it."), .rejected)
+        }
+        let members = knownStates.values.filter { $0.parentWholeDisk == drive.disk }
+        var attempted = false
+        do {
+            scanner.invalidateInventoryCache()
+            let volumes = try members.map { state -> DiskVolume in
+                let current = try scanner.info(for: state.deviceIdentifier)
+                guard let expected = knownVolumesByStableIdentity[state.stableIdentity],
+                      state.isExternal, current.isExternal, current.isNTFS,
+                      drive.partitions[state.deviceIdentifier] != nil,
+                      current.deviceIdentifier == state.deviceIdentifier,
+                      current.parentWholeDisk == drive.disk,
+                      expected.matchesDurableIdentity(of: current) else {
+                    throw AppError(message: "The partitions changed. Rescan before ejecting this drive.")
+                }
+                return current
+            }
+            // Stay on the scan queue through both phases, so a disk-change scan
+            // cannot mount a sibling between the whole-disk unmount and eject.
+            attempted = true
+            try ejectPhysicalDrive(drive) {
+                for volume in volumes {
+                    try mounter.waitForWorkerExit(volume: volume)
+                }
+            }
+        } catch {
+            scanner.invalidateInventoryCache()
+            invalidateMountObservationCache()
+            return (knownResult(.error, "Eject All failed: \(error.localizedDescription)"), attempted ? .failed : .rejected)
+        }
+
+        // A successful eject can leave BSD nodes behind. Hold only the same
+        // physical attachment, even when the approval callback was unavailable.
+        driveEjections.record(drive.disk, matching: String(format: "ioregistry-%016llx", drive.wholeID))
+        scanner.invalidateInventoryCache()
+        invalidateMountObservationCache()
+        for state in members {
+            clearTracking(for: state.stableIdentity)
+            knownStates[state.stableIdentity] = state.transition(
+                mountPoint: "", mode: .unmounted, reason: Self.driveEjectedReason
+            )
+        }
+        return (reconcileResult(from: knownStates, lastError: ""), .ejected)
     }
 
     public func ejectVolume(stableIdentity: String) -> ReconcileResult {
@@ -283,7 +346,7 @@ public final class NTFSOrchestrator {
         userEjectedStableIdentities.insert(current.stableIdentity)
         knownStates[current.stableIdentity] = current.transition(
             mountPoint: "", mode: .unmounted,
-            reason: "User unmounted this NTFS partition. Click Fix to mount it again."
+            reason: Self.partitionEjectedReason
         )
         return reconcileResult(from: knownStates, lastError: "")
     }
@@ -490,6 +553,10 @@ public final class NTFSOrchestrator {
 
         for volume in volumes {
             let id = volume.stableIdentity
+            if !volume.isMounted, driveEjections.holds(volume) {
+                newStates[id] = externallyEjectedState(for: volume)
+                continue
+            }
             if !userEjectedStableIdentities.contains(id) {
                 knownVolumesByStableIdentity[id] = volume
             }
@@ -510,6 +577,10 @@ public final class NTFSOrchestrator {
                 let resultState = try Shell.runtimeMetrics.measureStage(identifier: "volume_convergence") {
                     try convergeVolume(volume: volume, consoleUser: consoleUser)
                 }
+                if resultState.mode == .unmounted, driveEjections.holds(volume) {
+                    newStates[id] = externallyEjectedState(for: volume)
+                    continue
+                }
                 newStates[id] = resultState
                 if resultState.mode == .readWrite, resultState.reason.isEmpty {
                     recordVerifiedMountFingerprint(for: resultState)
@@ -525,6 +596,10 @@ public final class NTFSOrchestrator {
                 }
                 clearBackoff(id)
             } catch {
+                if driveEjections.holds(volume), !volume.isMounted {
+                    newStates[id] = externallyEjectedState(for: volume)
+                    continue
+                }
                 invalidateDependencyReportCache()
                 let delay = registerFailure(id)
                 let reason = "\(error.localizedDescription). retry in \(Int(delay))s"
@@ -1133,6 +1208,14 @@ public final class NTFSOrchestrator {
         return "NTFS volume is mounted read-only outside the NTFS Access managed mountpoint"
     }
 
+    // Finder may have ejected the disk while a scan was verifying identity or
+    // trying another mount method. Check again at each mutation boundary.
+    private func checkForEject(_ volume: DiskVolume) throws {
+        if driveEjections.holds(volume) {
+            throw AppError(message: "User ejected this drive. Automatic mounting paused.")
+        }
+    }
+
     @discardableResult
     private func mountWritablePreferredPath(
         volume: DiskVolume,
@@ -1147,6 +1230,7 @@ public final class NTFSOrchestrator {
         var currentVolume = volume
         var needsFreshVolumeAfterRegisteredAttempt = false
         if shouldUseRegisteredFilesystemPersonality(for: currentVolume) {
+            try checkForEject(currentVolume)
             do {
                 invalidateMountObservationCache()
                 do {
@@ -1188,11 +1272,26 @@ public final class NTFSOrchestrator {
             } catch {
                 if error is NTFSWorkerExitError { throw error }
                 invalidateMountObservationCache()
-                Log.warning("Registered filesystem mount failed for \(volume.stableIdentity); retrying direct NTFS Access path: \(error.localizedDescription)")
                 let refreshed = try revalidatedVolumeForMutation(
                     volume,
                     operation: "recovering from registered mount failure"
                 )
+                // Disk Arbitration can finish its own mount while the daemon
+                // is binding the device. A stale request must not disconnect
+                // a verified mount that Finder has already started using.
+                if refreshed.isManagedByNTFSAccessBundle, refreshed.isMounted, refreshed.isWritable {
+                    switch registeredWritableMountVerification(refreshed, by: user) {
+                    case .passed:
+                        clearRegisteredMountRetry(for: volume.stableIdentity)
+                        confirmedWritableNTFSAccessDevices.insert(volume.stableIdentity)
+                        return true
+                    case .mountedButUserWriteProbeFailed:
+                        return false
+                    case .unusable:
+                        break
+                    }
+                }
+                Log.warning("Registered filesystem mount failed for \(volume.stableIdentity); retrying direct NTFS Access path: \(error.localizedDescription)")
                 if refreshed.isMounted {
                     invalidateMountObservationCache()
                     try ensureUnmounted(volume: refreshed, using: mounter)
@@ -1215,6 +1314,7 @@ public final class NTFSOrchestrator {
         }
         invalidateMountObservationCache()
         if let boundSafetyMounter = mounter as? BoundWriteSafetyMounting {
+            try checkForEject(currentVolume)
             _ = try boundSafetyMounter.mountReadWriteWithBoundSafety(volume: currentVolume, user: user)
         } else {
             let probeResult = probe.checkWriteSafety(deviceNode: currentVolume.deviceNode)
@@ -1224,6 +1324,7 @@ public final class NTFSOrchestrator {
                     probeResult: probeResult
                 )
             }
+            try checkForEject(currentVolume)
             _ = try mounter.mountReadWrite(volume: currentVolume, user: user)
         }
         invalidateMountObservationCache()
@@ -1290,6 +1391,9 @@ public final class NTFSOrchestrator {
         let currentVolume = authoritativeCurrent
             .mergingVerifiedDisplayMetadata(from: expectedVolume)
 
+        if !currentVolume.isMounted, driveEjections.holds(currentVolume) {
+            return externallyEjectedState(for: currentVolume.copyWithStableIdentity(state.stableIdentity))
+        }
         let probeResult = probe.checkWriteSafety(deviceNode: currentVolume.deviceNode)
         guard probeResult.safeForWrite else {
             throw AppError(message: "writable recovery safety probe failed for \(state.stableIdentity): \(probeResult.reason)")
@@ -1331,6 +1435,7 @@ public final class NTFSOrchestrator {
         guard !mountVolume.isMounted else {
             throw AppError(message: "Volume \(volume.deviceIdentifier) became mounted before managed recovery could start")
         }
+        try checkForEject(mountVolume)
         _ = try mounter.mountReadWrite(volume: mountVolume, user: consoleUser)
 
         let refreshed = refreshedStateAfterMount(
@@ -2081,12 +2186,26 @@ public final class NTFSOrchestrator {
         nextRetryAt.removeValue(forKey: identifier)
     }
 
+    private func externallyEjectedState(for volume: DiskVolume) -> ManagedVolumeState {
+        let id = volume.stableIdentity
+        let displayVolume = knownVolumesByStableIdentity[id].map {
+            volume.mergingVerifiedDisplayMetadata(from: $0)
+        } ?? volume
+        knownVolumesByStableIdentity[id] = displayVolume
+        clearTracking(for: id)
+        return ManagedVolumeState(
+            volume: displayVolume, mountPoint: "", mode: .unmounted,
+            reason: Self.driveEjectedReason,
+            lastTransitionAt: now()
+        )
+    }
+
     private func userEjectedState(for volume: DiskVolume) -> ManagedVolumeState {
         ManagedVolumeState(
             volume: volume,
             mountPoint: "",
             mode: .unmounted,
-            reason: "User unmounted this NTFS partition. Click Fix to mount it again.",
+            reason: Self.partitionEjectedReason,
             lastTransitionAt: Date()
         )
     }
@@ -2200,6 +2319,7 @@ public final class NTFSOrchestrator {
             throw AppError(message: "Volume \(expected.deviceIdentifier) became mounted before the read-only mount could start")
         }
         invalidateMountObservationCache()
+        try checkForEject(current)
         let mountPoint = try mounter.mountReadOnly(volume: current, user: user)
         invalidateMountObservationCache()
         return mountPoint
@@ -2214,6 +2334,7 @@ public final class NTFSOrchestrator {
             throw AppError(message: "Volume \(expected.deviceIdentifier) became mounted before native read-only recovery could start")
         }
         invalidateMountObservationCache()
+        try checkForEject(current)
         try mounter.mountNativeReadOnly(volume: current)
         invalidateMountObservationCache()
     }
@@ -2436,7 +2557,7 @@ public final class NTFSOrchestrator {
         }
 
         let mountPoint = lastMountedState?.mountPoint ?? "(unknown)"
-        throw AppError(message: "Unmount command completed but \(volumeName) is still mounted at \(mountPoint)")
+        throw AppError(message: "\(volumeName) is still mounted at \(mountPoint) after the eject request.")
     }
 
     private func ensureUnmounted(volume: DiskVolume, using mounter: VolumeMounting) throws {
@@ -2461,6 +2582,7 @@ public final class NTFSOrchestrator {
             }
 
             invalidateMountObservationCache()
+            try checkForEject(state)
             try mounter.unmount(volume: state, force: true)
             invalidateMountObservationCache()
 

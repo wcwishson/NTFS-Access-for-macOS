@@ -3,6 +3,33 @@ import Foundation
 import NTFSAccessCore
 import NTFSAccessShared
 
+protocol DashboardClient: AnyObject {
+    func getDashboardState(completion: @escaping (Result<DashboardStateDTO, Error>) -> Void)
+    func scanNow(completion: @escaping (Result<OperationResultDTO, Error>) -> Void)
+    func repairVolume(stableIdentity: String, action: VolumeRecoveryActionRaw,
+                      completion: @escaping (Result<OperationResultDTO, Error>) -> Void)
+    func ejectVolume(stableIdentity: String, completion: @escaping (Result<OperationResultDTO, Error>) -> Void)
+    func ejectDrive(stableIdentity: String, token: String, completion: @escaping (Result<OperationResultDTO, Error>) -> Void)
+}
+
+extension XPCClient: DashboardClient {}
+
+enum VolumeActivity: String, Sendable {
+    case mounting = "Mounting…"
+    case ejecting = "Ejecting…"
+    case ejectingDrive = "Ejecting drive…"
+    case repairing = "Checking access…"
+
+    var actionTitle: String {
+        switch self {
+        case .mounting: "Mount"
+        case .ejecting: "Eject"
+        case .ejectingDrive: "Eject All"
+        case .repairing: "Fix"
+        }
+    }
+}
+
 enum VolumeStatusColor: String, Sendable {
     case green
     case yellow
@@ -16,6 +43,7 @@ struct VolumeStatusRow: Identifiable, Sendable {
     let deviceIdentifier: String
     let parentWholeDisk: String
     let parentWholeDiskName: String
+    let driveEjectToken: String
     let volumeName: String
     let mountPoint: String
     let modeRawValue: String
@@ -25,6 +53,9 @@ struct VolumeStatusRow: Identifiable, Sendable {
     let presentationState: VolumePresentationStateRaw
     let primaryAction: VolumeRecoveryActionRaw
     let isActionable: Bool
+    var activity: VolumeActivity?
+    var actionFailure: String?
+    var failedActivity: VolumeActivity?
 
     var displayName: String {
         if !volumeName.isEmpty {
@@ -60,6 +91,7 @@ struct VolumeStatusRow: Identifiable, Sendable {
     }
 
     var modeLabel: String {
+        if let activity { return activity.rawValue }
         switch presentationState {
         case .readWriteVerified:
             return "Read/write"
@@ -78,7 +110,7 @@ struct VolumeStatusRow: Identifiable, Sendable {
         case .unsafeNTFS:
             return "Windows cleanup needed"
         case .ejected:
-            return "Unmounted"
+            return "Ejected"
         case .scanning:
             return "Scanning"
         case .disconnected:
@@ -89,11 +121,29 @@ struct VolumeStatusRow: Identifiable, Sendable {
     }
 
     var isFixEnabled: Bool {
-        isActionable
+        isActionable && activity == nil
     }
 
-    var fixButtonTitle: String {
-        return "Fix"
+    var mountButtonTitle: String {
+        if activity == .mounting { return "Mount" }
+        if activity == .ejecting { return "Eject" }
+        return mountPoint.isEmpty ? "Mount" : "Eject"
+    }
+
+    var canToggleMount: Bool {
+        activity == nil && (!mountPoint.isEmpty || (primaryAction == .retryMount && isActionable))
+    }
+
+    var needsSeparateFix: Bool {
+        isActionable && !(mountPoint.isEmpty && primaryAction == .retryMount)
+    }
+
+    static func canEjectAll(_ rows: [VolumeStatusRow]) -> Bool {
+        guard let first = rows.first, !first.driveEjectToken.isEmpty,
+              rows.allSatisfy({ $0.driveEjectToken == first.driveEjectToken && $0.activity == nil }) else {
+            return false
+        }
+        return rows.contains { !$0.mountPoint.isEmpty || !$0.reason.hasPrefix("User ejected this drive") }
     }
 
     var mountPointLabel: String {
@@ -101,7 +151,10 @@ struct VolumeStatusRow: Identifiable, Sendable {
     }
 
     var reasonLabel: String {
-        reason.isEmpty ? "" : reason
+        if activity != nil { return "" }
+        if let actionFailure { return actionFailure }
+        if presentationState == .ejected { return "Click Mount to use this partition again." }
+        return reason
     }
 
     init(dto: VolumeStateDTO) {
@@ -110,6 +163,7 @@ struct VolumeStatusRow: Identifiable, Sendable {
         self.deviceIdentifier = dto.deviceIdentifier
         self.parentWholeDisk = dto.parentWholeDisk
         self.parentWholeDiskName = dto.parentWholeDiskName
+        self.driveEjectToken = dto.driveEjectToken
         self.volumeName = dto.volumeName
         self.mountPoint = dto.mountPoint
         self.modeRawValue = dto.modeRawValue
@@ -145,14 +199,23 @@ struct DashboardSnapshot: Sendable {
 @MainActor
 final class VolumeStatusViewModel {
     var onChange: ((DashboardSnapshot) -> Void)?
+    var onServiceChange: ((ServiceStateDTO?, String) -> Void)?
 
-    private let xpcClient: XPCClient
+    private struct Request {
+        let token = UUID()
+        let activity: VolumeActivity
+        var finished = false
+        var failure: String?
+    }
+
+    private var requests: [String: Request] = [:]
+    private let xpcClient: any DashboardClient
     private var snapshot = DashboardSnapshot.initial
     private var refreshSequencer = DashboardRefreshSequencer()
     private var lastAppliedDaemonInstanceIdentifier: String?
     private var lastAppliedGeneration: Int64?
 
-    init(xpcClient: XPCClient = XPCClient()) {
+    init(xpcClient: any DashboardClient = XPCClient()) {
         self.xpcClient = xpcClient
     }
 
@@ -165,6 +228,9 @@ final class VolumeStatusViewModel {
     }
 
     private func startRefresh(_ refreshID: Int) {
+        // A poll already in flight when Mount completes may still say Ejected.
+        // Only a snapshot requested after the reply can end the animation.
+        let finished = requests.filter { $0.value.finished }
         xpcClient.getDashboardState { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self else {
@@ -183,13 +249,31 @@ final class VolumeStatusViewModel {
 
                 switch result {
                 case .success(let dashboardState):
-                    guard self.shouldApply(dashboardState) else {
+                    guard self.shouldApply(dashboardState, completingRequest: !finished.isEmpty) else {
                         return
                     }
+                    for (id, request) in finished where self.requests[id]?.token == request.token {
+                        self.requests.removeValue(forKey: id)
+                    }
+                    self.onServiceChange?(dashboardState.serviceState, "")
                     let serviceSnapshot = ServiceDashboardSnapshot(dto: dashboardState.serviceState)
+                    let previous = Dictionary(snapshot.rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                     let rows = dashboardState.volumeStates
                         .filter(\.isExternal)
-                        .map(VolumeStatusRow.init(dto:))
+                        .map { dto in
+                            var row = VolumeStatusRow(dto: dto)
+                            if let request = finished[row.id] {
+                                row.actionFailure = request.failure
+                                if request.failure != nil { row.failedActivity = request.activity }
+                            } else if let last = previous[row.id], last.deviceIdentifier == row.deviceIdentifier,
+                                      last.driveEjectToken == row.driveEjectToken, last.mountPoint == row.mountPoint {
+                                // A disk-change scan can arrive immediately after a busy
+                                // refusal. Keep the explanation until a retry or state change.
+                                row.actionFailure = last.actionFailure
+                                row.failedActivity = last.failedActivity
+                            }
+                            return row
+                        }
                         .sorted { lhs, rhs in
                             if lhs.driveSortKey != rhs.driveSortKey {
                                 return lhs.driveSortKey.localizedStandardCompare(rhs.driveSortKey) == .orderedAscending
@@ -208,6 +292,8 @@ final class VolumeStatusViewModel {
                         updatedAt: serviceSnapshot.updatedAt
                     )
                 case .failure(let error):
+                    self.onServiceChange?(nil, error.localizedDescription)
+                    self.requests.removeAll()
                     self.lastAppliedDaemonInstanceIdentifier = nil
                     self.lastAppliedGeneration = nil
                     self.update(
@@ -237,7 +323,12 @@ final class VolumeStatusViewModel {
     }
 
     func fix(row: VolumeStatusRow) {
-        guard row.isFixEnabled else {
+        guard row.isFixEnabled, requests[row.id] == nil else {
+            return
+        }
+
+        if row.primaryAction == .retryMount || row.primaryAction == .retryWritableTakeover {
+            perform(row.primaryAction == .retryMount ? .mounting : .repairing, on: row)
             return
         }
 
@@ -245,9 +336,10 @@ final class VolumeStatusViewModel {
             openFullDiskAccessSettings()
         }
 
-        update(isLoading: true, operationMessage: "Running \(row.fixButtonTitle.lowercased()) for \(row.displayName)...")
+        let actionTitle = "Fix"
+        update(isLoading: true, operationMessage: "Running \(actionTitle.lowercased()) for \(row.displayName)...")
         xpcClient.repairVolume(stableIdentity: row.stableIdentity, action: row.primaryAction) { [weak self] result in
-            let message = Self.operationMessage(prefix: "Fix", result: result)
+            let message = Self.operationMessage(prefix: actionTitle, result: result)
             Task { @MainActor [weak self] in
                 self?.update(isLoading: false, operationMessage: message)
                 self?.refresh()
@@ -256,6 +348,7 @@ final class VolumeStatusViewModel {
     }
 
     func openInFinder(row: VolumeStatusRow) {
+        guard requests[row.id] == nil else { return }
         guard !row.mountPoint.isEmpty else {
             update(operationMessage: "No mount point is available for \(row.displayName).")
             return
@@ -264,14 +357,45 @@ final class VolumeStatusViewModel {
         NSWorkspace.shared.open(URL(fileURLWithPath: row.mountPoint))
     }
 
-    func eject(row: VolumeStatusRow) {
-        update(isLoading: true, operationMessage: "Unmounting \(row.displayName)...")
-        xpcClient.ejectVolume(stableIdentity: row.stableIdentity) { [weak self] result in
-            let message = Self.operationMessage(prefix: "Unmount", result: result)
+    func toggleMount(row: VolumeStatusRow) {
+        guard row.canToggleMount, let current = snapshot.rows.first(where: { $0.id == row.id }),
+              current.deviceIdentifier == row.deviceIdentifier, current.mountPoint == row.mountPoint,
+              current.canToggleMount else { return }
+        perform(current.mountPoint.isEmpty ? .mounting : .ejecting, on: current)
+    }
+
+    func ejectDrive(containing row: VolumeStatusRow) {
+        let members = snapshot.rows.filter { $0.parentWholeDisk == row.parentWholeDisk }
+        guard members.contains(where: { $0.id == row.id && $0.driveEjectToken == row.driveEjectToken }),
+              VolumeStatusRow.canEjectAll(members) else { return }
+        perform(.ejectingDrive, on: row, members: members)
+    }
+
+    private func perform(_ activity: VolumeActivity, on row: VolumeStatusRow, members: [VolumeStatusRow]? = nil) {
+        let ids = (members ?? [row]).map(\.id)
+        guard ids.allSatisfy({ requests[$0] == nil }) else { return }
+        let request = Request(activity: activity)
+        for id in ids { requests[id] = request }
+        update(isLoading: true, operationMessage: activity.rawValue)
+
+        let completion: (Result<OperationResultDTO, Error>) -> Void = { [weak self] result in
+            let failure = (try? result.get().success) == true
+                ? nil : Self.operationMessage(prefix: activity.actionTitle, result: result)
             Task { @MainActor [weak self] in
-                self?.update(isLoading: false, operationMessage: message)
-                self?.refresh()
+                guard let self, self.requests[row.id]?.token == request.token else { return }
+                for id in ids where self.requests[id]?.token == request.token {
+                    self.requests[id]?.finished = true
+                }
+                self.requests[row.id]?.failure = failure
+                self.refresh()
             }
+        }
+        if activity == .ejectingDrive {
+            xpcClient.ejectDrive(stableIdentity: row.stableIdentity, token: row.driveEjectToken, completion: completion)
+        } else if activity == .ejecting {
+            xpcClient.ejectVolume(stableIdentity: row.stableIdentity, completion: completion)
+        } else {
+            xpcClient.repairVolume(stableIdentity: row.stableIdentity, action: row.primaryAction, completion: completion)
         }
     }
 
@@ -294,13 +418,15 @@ final class VolumeStatusViewModel {
         Self.guidanceMessage(for: row.primaryAction)
     }
 
-    private func shouldApply(_ dashboardState: DashboardStateDTO) -> Bool {
+    private func shouldApply(_ dashboardState: DashboardStateDTO, completingRequest: Bool) -> Bool {
         guard dashboardState.daemonInstanceIdentifier == lastAppliedDaemonInstanceIdentifier else {
             lastAppliedDaemonInstanceIdentifier = dashboardState.daemonInstanceIdentifier
             lastAppliedGeneration = dashboardState.generation
             return true
         }
 
+        // A rejected request can finish without changing the service's generation.
+        if completingRequest, dashboardState.generation == lastAppliedGeneration { return true }
         guard let lastAppliedGeneration, dashboardState.generation > lastAppliedGeneration else {
             return false
         }
@@ -319,10 +445,18 @@ final class VolumeStatusViewModel {
         updatedAt: Date? = nil
     ) {
         snapshot = DashboardSnapshot(
-            rows: rows ?? snapshot.rows,
+            rows: (rows ?? snapshot.rows).map { row in
+                var current = row
+                current.activity = requests[row.id]?.activity
+                if current.activity != nil {
+                    current.actionFailure = nil
+                    current.failedActivity = nil
+                }
+                return current
+            },
             serviceHealth: serviceHealth ?? snapshot.serviceHealth,
             serviceMessage: serviceMessage ?? snapshot.serviceMessage,
-            isLoading: isLoading ?? snapshot.isLoading,
+            isLoading: !requests.isEmpty || (isLoading ?? snapshot.isLoading),
             operationMessage: operationMessage ?? snapshot.operationMessage,
             operation: operation ?? snapshot.operation,
             updatedAt: updatedAt ?? snapshot.updatedAt
@@ -405,5 +539,28 @@ private struct ServiceDashboardSnapshot: Sendable {
         self.operation = dto.operation
         self.operationMessage = dto.operationMessage
         self.updatedAt = dto.updatedAt
+    }
+}
+
+extension VolumeStatusRow {
+    var readyForBulkMount: Bool { canToggleMount && mountPoint.isEmpty && presentationState == .ejected }
+
+    func guidance(_ words: DashboardStrings) -> String {
+        if activity != nil { return "" }
+        if let actionFailure {
+            let issue = actionFailure.lowercased()
+            if issue.contains("in use") || issue.contains("busy") {
+                return words("Drive in use. Close open files and try again.")
+            }
+            return actionFailure
+        }
+        switch presentationState {
+        case .rawAccessDenied: return words("Check Full Disk Access in System Settings.")
+        case .macFUSEUnavailable: return words("Approve or reinstall macFUSE to enable writing.")
+        case .unsafeNTFS: return words("Check the drive in Windows and shut Windows down fully.")
+        case .ejected: return words("Mount the volume to see available space.")
+        case .readWriteVerified: return ""
+        default: return reason
+        }
     }
 }

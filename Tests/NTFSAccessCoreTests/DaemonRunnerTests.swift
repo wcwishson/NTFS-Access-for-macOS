@@ -518,10 +518,11 @@ final class DaemonRunnerTests: XCTestCase {
         let blockingScanResult = waitForOperation { session.scanNowBlocking($0) }
         let retryResult = waitForOperation { session.retryMounts($0) }
         let blockingRetryResult = waitForOperation { session.retryMountsBlocking($0) }
+        let driveResult = waitForOperation { session.ejectDrive(stableIdentity: "volume", token: "stale", reply: $0) }
         let notificationsResult = waitForOperation { session.setNotificationsEnabled(false, reply: $0) }
         let durabilityResult = waitForOperation { session.setDurabilityMode(MountDurabilityMode.conservative.rawValue, reply: $0) }
 
-        for result in [scanResult, blockingScanResult, retryResult, blockingRetryResult, notificationsResult, durabilityResult] {
+        for result in [scanResult, blockingScanResult, retryResult, blockingRetryResult, driveResult, notificationsResult, durabilityResult] {
             XCTAssertFalse(result.success)
             XCTAssertTrue(result.message.contains("Not authorized"), result.message)
         }
@@ -670,7 +671,7 @@ final class DaemonRunnerTests: XCTestCase {
         }
 
         XCTAssertTrue(ejectResult.success, ejectResult.message)
-        XCTAssertTrue(ejectResult.message.contains("unmounted"), ejectResult.message)
+        XCTAssertEqual(ejectResult.message, "Partition ejected.")
         eventually(timeout: 1) {
             fixture.stateStore.currentVolumeStates().first?.mode == .unmounted
         }
@@ -679,6 +680,10 @@ final class DaemonRunnerTests: XCTestCase {
         let scanResult = waitForOperation { session.scanNowBlocking($0) }
         XCTAssertTrue(scanResult.success, scanResult.message)
         XCTAssertEqual(fixture.stateStore.currentVolumeStates().first?.mode, .unmounted)
+        let ejected = try XCTUnwrap(fixture.stateStore.currentVolumeStates().first)
+        XCTAssertEqual(ejected.presentationState, .ejected)
+        XCTAssertEqual(ejected.primaryAction, .retryMount)
+        XCTAssertTrue(ejected.reason.contains("User ejected this partition"))
         XCTAssertEqual(fixture.mounter.unmountCallCount, 1)
 
         let retryResult = waitForOperation { session.retryMountsBlocking($0) }
@@ -730,7 +735,7 @@ final class DaemonRunnerTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.18)
         let repairedState = try XCTUnwrap(fixture.stateStore.currentVolumeStates().first)
         XCTAssertEqual(repairedState.mode, .readWrite)
-        XCTAssertFalse(repairedState.reason.localizedCaseInsensitiveContains("user unmounted"))
+        XCTAssertFalse(repairedState.reason.localizedCaseInsensitiveContains("user ejected"))
     }
 
     func testXPCAllowedMutatingCallsPreserveExistingBehavior() throws {

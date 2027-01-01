@@ -4,13 +4,22 @@ import NTFSAccessCore
 @main
 struct NewFSNTFSAccessMain {
     static func main() {
+        let invocation: ParsedArguments
         do {
-            let invocation = try parseArguments(Array(CommandLine.arguments.dropFirst()))
+            invocation = try parseArguments(Array(CommandLine.arguments.dropFirst()))
+        } catch {
+            if !error.localizedDescription.isEmpty {
+                fputs("Error: \(error.localizedDescription)\n", stderr)
+            }
+            fputs(usage + "\n", stderr)
+            exit(1)
+        }
+
+        do {
             let formatter = try FormatterInvocation(label: invocation.label, deviceArgument: invocation.deviceArgument)
             try formatter.run()
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)
-            fputs(usage, stderr)
             exit(1)
         }
     }
@@ -64,7 +73,7 @@ struct NewFSNTFSAccessMain {
 
         init(label: String?, deviceArgument: String) throws {
             self.label = label?.trimmingCharacters(in: .whitespacesAndNewlines)
-            self.geometry = try DevicePathResolver.diskGeometry(for: deviceArgument)
+            self.geometry = try DevicePathResolver.formatGeometry(for: deviceArgument)
             try DevicePathResolver.validateSafeFormatTarget(geometry)
         }
 
@@ -74,7 +83,7 @@ struct NewFSNTFSAccessMain {
             }
 
             let target = try DevicePathResolver.openStableFormatTarget(for: geometry)
-            let currentGeometry = try DevicePathResolver.diskGeometry(for: geometry.blockDevicePath)
+            let currentGeometry = try DevicePathResolver.formatGeometry(for: geometry.blockDevicePath)
             try DevicePathResolver.validateSafeFormatTarget(currentGeometry)
             guard geometry.hasSameFormatTarget(as: currentGeometry) else {
                 throw AppError(

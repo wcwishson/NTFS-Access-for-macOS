@@ -1,6 +1,7 @@
 import Darwin
 import DiskArbitration
 import Foundation
+import IOKit
 
 public struct MountedFilesystemFingerprint: Equatable, Sendable {
     public let source: String
@@ -94,6 +95,13 @@ struct DiskArbitrationUnmountOutcome: Equatable, Sendable {
     let message: String?
 
     static let success = DiskArbitrationUnmountOutcome(status: nil, message: nil)
+
+    var isBusy: Bool {
+        // A filesystem refusal can arrive as Mach unix_err(EBUSY) instead
+        // of Disk Arbitration's own busy status (mach/error.h, err_sub(3)).
+        let unixBusy = (Int32(3) << 14) | EBUSY
+        return status == Int32(truncatingIfNeeded: kDAReturnBusy) || status == unixBusy
+    }
 }
 
 struct DiskArbitrationUnmountError: LocalizedError {
@@ -166,7 +174,8 @@ struct MountedFilesystemUnmountError: LocalizedError {
     let errorNumber: Int32
 
     var errorDescription: String? {
-        "Unmount failed for \(deviceIdentifier): \(String(cString: strerror(errorNumber)))"
+        if errorNumber == EBUSY { return "This partition is in use. Close open files and try again." }
+        return "Eject failed for \(deviceIdentifier): \(String(cString: strerror(errorNumber)))"
     }
 }
 
@@ -287,6 +296,9 @@ final class MountedFilesystemUnmounter: MountedFilesystemUnmounting {
                 )
             }
             guard outcome == .success else {
+                if outcome.isBusy {
+                    throw MountedFilesystemUnmountError(deviceIdentifier: volume.deviceIdentifier, errorNumber: EBUSY)
+                }
                 let detail = outcome.message ?? outcome.status.map { "dissenter status \($0)" } ?? "unmount was rejected"
                 throw DiskArbitrationUnmountError(deviceIdentifier: volume.deviceIdentifier, detail: detail)
             }
@@ -366,25 +378,71 @@ final class MountedFilesystemUnmounter: MountedFilesystemUnmounting {
         let context = Unmanaged.passRetained(
             DiskArbitrationCallbackContext(target: target, completion: completion)
         )
-        DADiskUnmount(target.disk, options, { _, dissenter, rawContext in
-            guard let rawContext else {
-                return
+        DADiskUnmount(target.disk, options, diskOperationCompleted, context.toOpaque())
+    }
+
+    private static let diskOperationCompleted: DADiskUnmountCallback = { _, dissenter, rawContext in
+        guard let rawContext else { return }
+        let context = Unmanaged<DiskArbitrationCallbackContext>.fromOpaque(rawContext).takeRetainedValue()
+        guard let dissenter else {
+            context.completion(.success)
+            return
+        }
+        context.completion(DiskArbitrationUnmountOutcome(
+            status: DADissenterGetStatus(dissenter),
+            message: DADissenterGetStatusString(dissenter) as String?
+        ))
+    }
+
+    static func ejectPhysicalDrive(_ expected: DriveEjectTarget, waitForFlush: () throws -> Void) throws {
+        let changed = AppError(message: "The physical drive changed. Rescan before ejecting it.")
+        guard let target = makeDiskArbitrationTarget(deviceIdentifier: expected.disk) as? DiskArbitrationUnmountTarget,
+              let description = DADiskCopyDescription(target.disk) as NSDictionary?,
+              description[kDADiskDescriptionMediaWholeKey] as? Bool == true,
+              description[kDADiskDescriptionDeviceInternalKey] as? Bool == false,
+              description[kDADiskDescriptionMediaBSDNameKey] as? String == expected.disk,
+              let partition = expected.partitions.keys.first else { throw changed }
+
+        func checkAttachment() throws {
+            let media = DADiskCopyIOMedia(target.disk)
+            guard media != IO_OBJECT_NULL else { throw changed }
+            defer { IOObjectRelease(media) }
+            var id: UInt64 = 0
+            guard IORegistryEntryGetRegistryEntryID(media, &id) == KERN_SUCCESS, id == expected.wholeID,
+                  DriveEjectTarget.resolve(partition, expected.disk) == expected else { throw changed }
+        }
+
+        try unmountAndEject(target, checkAttachment: checkAttachment, waitForFlush: waitForFlush)
+    }
+
+    private static func unmountAndEject(_ target: DiskArbitrationUnmountTarget,
+                                        checkAttachment: () throws -> Void, waitForFlush: () throws -> Void) throws {
+        func wait(_ completion: DiskArbitrationCompletion, allowAlreadyUnmounted: Bool = false) throws {
+            guard let result = completion.wait(timeout: 90) else {
+                throw AppError(message: "Eject timed out. Leave the drive connected and check Finder.")
             }
-            let context = Unmanaged<DiskArbitrationCallbackContext>
-                .fromOpaque(rawContext)
-                .takeRetainedValue()
-            guard let dissenter else {
-                context.completion(.success)
-                return
+            if allowAlreadyUnmounted, result.status == Int32(truncatingIfNeeded: kDAReturnNotMounted) { return }
+            guard result == .success else {
+                if result.isBusy {
+                    throw AppError(message: "Drive in use. Leave it connected. Close open files and try again.")
+                }
+                throw AppError(message: result.message ?? "macOS could not eject this drive. Leave it connected.")
             }
-            let message = DADissenterGetStatusString(dissenter) as String?
-            context.completion(
-                DiskArbitrationUnmountOutcome(
-                    status: DADissenterGetStatus(dissenter),
-                    message: message
-                )
-            )
-        }, context.toOpaque())
+        }
+
+        try checkAttachment()
+        let unmount = DiskArbitrationCompletion()
+        submitDiskArbitrationUnmount(target: target, options: UInt32(kDADiskUnmountOptionWhole)) {
+            unmount.complete(with: $0)
+        }
+        try wait(unmount, allowAlreadyUnmounted: true)
+        try waitForFlush()
+        try checkAttachment()
+        let eject = DiskArbitrationCompletion()
+        let context = DiskArbitrationCallbackContext(target: target) { eject.complete(with: $0) }
+        DADiskEject(target.disk, UInt32(kDADiskEjectOptionDefault), diskOperationCompleted,
+                    Unmanaged.passRetained(context).toOpaque())
+        try wait(eject)
     }
 
     private static func openLease(for volume: DiskVolume) throws -> MountedFilesystemLease {

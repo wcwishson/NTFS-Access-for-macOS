@@ -36,6 +36,33 @@ final class FilesystemBundleScriptTests: XCTestCase {
         )
     }
 
+    func testMountWrapperHandlesBothArgumentOrdersAndPreservesReadOnly() throws {
+        let wrapper = filesystemUtilURL().deletingLastPathComponent().appendingPathComponent("mount_ntfsaccess")
+        let source = try String(contentsOf: wrapper, encoding: .utf8)
+        let start = try XCTUnwrap(source.range(of: "exec \"$APP_HELPER\" --mount-helper \"$@\""))
+        let adapter = String(source[..<start.lowerBound])
+            .replacingOccurrences(of: "/Library/NTFSAccess/PrivilegedRuntime/Contents/MacOS/NTFSMenuApp", with: "/usr/bin/printf")
+            + #"printf '%s\n' "$@""#
+        let pair = ["/dev/disk999999s2", "/Volumes/Sample Disk"]
+        let identity = "ntfsaccess_attachment=ioregistry-0000000000000032"
+        for (arguments, expected) in [
+            (["-o", "nosuid,nodev,ro", "-o", identity] + pair, pair + ["nosuid", "nodev", "ro", identity]),
+            (["-o", "rdonly"] + pair, pair + ["rdonly"]),
+            (pair + ["removable", "readonly"], pair + ["removable", "readonly"])
+        ] {
+            let result = try run("/bin/bash", ["-c", adapter, "mount_ntfsaccess"] + arguments)
+            XCTAssertEqual(result.status, 0, result.stderr)
+            XCTAssertEqual(result.stdout.split(separator: "\n").map(String.init), expected)
+        }
+        for invalid in [["-o", "ro"], ["-o", ""] + pair, ["-o", "ro\nrw"] + pair,
+                        ["-o", "rw,"] + pair, ["-o", "ro,,nosuid"] + pair,
+                        ["-o", "unknown"] + pair, ["-o", "ro"] + pair + ["extra"]] {
+            let result = try run("/bin/bash", ["-c", adapter, "mount_ntfsaccess"] + invalid)
+            XCTAssertEqual(result.status, 64)
+            XCTAssertTrue(result.stdout.isEmpty)
+        }
+    }
+
     func testUtilMountActionForwardsDeviceMountpointAndFlagsThroughThinWrapper() throws {
         let harness = try makeUtilHarness(deviceInfo: diskInfo())
         defer { try? FileManager.default.removeItem(at: harness.root) }
@@ -67,7 +94,7 @@ final class FilesystemBundleScriptTests: XCTestCase {
                 environment: harness.environment
             )
 
-            XCTAssertEqual(result.status, 1, result.stderr)
+            XCTAssertEqual(result.status, 254, result.stderr)
             XCTAssertTrue(result.stderr.contains("NTFS Access declined probe"), result.stderr)
             XCTAssertFalse(FileManager.default.fileExists(atPath: harness.mountArguments.path))
         }
@@ -301,7 +328,7 @@ final class FilesystemBundleScriptTests: XCTestCase {
             ["-p", "/dev/rdisk4s1", "removable", "writable"],
             environment: harness.environment
         )
-        XCTAssertEqual(probeResult.status, 1, probeResult.stderr)
+        XCTAssertEqual(probeResult.status, 254, probeResult.stderr)
         XCTAssertTrue(probeResult.stderr.contains("no NTFS filesystem evidence"), probeResult.stderr)
 
         let repairResult = try run(
@@ -490,6 +517,32 @@ final class FilesystemBundleScriptTests: XCTestCase {
         XCTAssertTrue(source.contains("NTFS Access declined probe"))
     }
 
+    func testDiskArbitrationProbeReturnsRecognizedWithOnDiskLabel() throws {
+        let source = try String(contentsOf: filesystemUtilURL(), encoding: .utf8)
+        let start = try XCTUnwrap(source.range(of: "volume_name=\"$(plist_optional_value \"$loaded_plist\" VolumeName)\""))
+        let end = try XCTUnwrap(source.range(of: "exit \"$recognized\"", range: start.upperBound..<source.endIndex))
+        let adapter = """
+        set -eu
+        recognized=255
+        loaded_plist=unused
+        info_mounted="$1"
+        info_mountpoint=""
+        device=/dev/null
+        plist_optional_value() { printf '%s' "$NAME"; }
+        resolve_tool() { [ "$1" = ntfslabel ] && printf 'read_label'; }
+        read_label() { [ "$1" = --no-action ] && [ "$2" = /dev/fd/3 ] && printf 'Photo 图集'; }
+        cleanup_metadata() { :; }
+        """ + "\n" + String(source[start.lowerBound..<end.upperBound])
+        for (mounted, name, expected) in [
+            ("false", "", "Photo 图集"), ("true", "", ""), ("false", "Stale", "Photo 图集"), ("true", "My Drive", "My Drive"),
+            ("true", "../test", ""), ("true", "one\ntwo", ""), ("true", "..", "")
+        ] {
+            let result = try run("/bin/bash", ["-c", adapter, "probe", mounted], environment: ["NAME": name])
+            XCTAssertEqual(result.status, 255, result.stderr)
+            XCTAssertEqual(result.stdout, expected)
+        }
+    }
+
     func testFilesystemUtilProbeDeclinesWhenProbeBackendsReportNoNTFSEvidence() throws {
         let harness = try makeUtilHarness(deviceInfo: diskInfo())
         defer { try? FileManager.default.removeItem(at: harness.root) }
@@ -500,7 +553,7 @@ final class FilesystemBundleScriptTests: XCTestCase {
             environment: harness.environment
         )
 
-        XCTAssertEqual(result.status, 1, result.stderr)
+        XCTAssertEqual(result.status, 254, result.stderr)
         XCTAssertTrue(result.stderr.contains("no NTFS filesystem evidence"), result.stderr)
         XCTAssertFalse(FileManager.default.fileExists(atPath: harness.mountArguments.path))
     }

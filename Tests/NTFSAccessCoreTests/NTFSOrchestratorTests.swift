@@ -346,7 +346,7 @@ final class NTFSOrchestratorTests: XCTestCase {
         let pending = orchestrator.ejectVolume(stableIdentity: mounted.stableIdentity)
         XCTAssertTrue(pending.lastError.contains("final flush"), pending.lastError)
         XCTAssertEqual(mounter.workerExitVolumes.last?.mountPoint, mounted.mountPoint)
-        XCTAssertFalse(pending.volumes.first?.reason.contains("User unmounted") ?? true)
+        XCTAssertFalse(pending.volumes.first?.reason.contains("User ejected") ?? true)
         XCTAssertTrue(mounter.calls.isEmpty)
 
         mounter.workerExitError = nil
@@ -1936,6 +1936,31 @@ final class NTFSOrchestratorTests: XCTestCase {
         XCTAssertTrue(result.lastError.contains("Scan failed"))
     }
 
+    func testConcurrentDiskUtilityMountIsVerifiedAndKeptConnected() {
+        let original = DiskVolume.testVolume(
+            filesystemType: "ntfsaccess", filesystemName: "NTFS Access",
+            mountPoint: nil, isMounted: false, isWritable: false
+        )
+        let scanner = FakeDiskScanner(volume: original)
+        let mounter = FakeMounter(scanner: scanner)
+        mounter.beforeRegisteredFailure = {
+            scanner.volume = original.copy(mountPoint: "/Volumes/Shared", isMounted: true, isWritable: true)
+        }
+        mounter.mountRegisteredPersonalityError = AppError(message: "Mount target changed while binding")
+        var probed = [String]()
+        let orchestrator = NTFSOrchestrator(
+            scanner: scanner, probe: FakeProbe(result: ProbeResult(safeForWrite: true, reason: "safe")),
+            mounter: mounter,
+            mountPointWriteProbe: { path, _ in probed.append(path); return .success(()) },
+            dependencyCheck: Self.readyDependencies
+        )
+        let result = orchestrator.reconcile()
+        XCTAssertEqual(result.volumes.first?.mode, .readWrite, result.lastError)
+        XCTAssertEqual(result.volumes.first?.mountPoint, "/Volumes/Shared")
+        XCTAssertEqual(probed, ["/Volumes/Shared"])
+        XCTAssertEqual(mounter.calls, ["mountUsingRegisteredPersonality(disk4s1,false)"])
+    }
+
     func testRegisteredMountFailureUsesDirectPathDuringCooldownAndRetriesAfterExpiry() {
         var currentDate = Date(timeIntervalSince1970: 1_000)
         let initialVolume = DiskVolume.testVolume(
@@ -2966,6 +2991,158 @@ final class NTFSOrchestratorTests: XCTestCase {
         ])
     }
 
+    func testEjectAllValidatesDriveAndWaitsForEveryWorkerWithoutAffectingOtherDrives() throws {
+        let partitions = (2...13).map { "disk4s\($0)" }
+        let volumes = (partitions + ["disk7s2"]).map { name in
+            DiskVolume.testVolume(deviceIdentifier: name, diskUUID: name,
+                parentWholeDisk: String(name.prefix(5)), volumeName: name,
+                filesystemType: "ntfsaccess", filesystemName: "NTFS Access",
+                mountPoint: "/Volumes/\(name)", isMounted: true, isWritable: true)
+        }
+        let scanner = FakeDiskScanner(volumes: volumes)
+        let mounter = FakeMounter(scanner: scanner)
+        let orchestrator = NTFSOrchestrator(scanner: scanner, mounter: mounter,
+            mountPointWriteProbe: Self.successfulWriteProbe, dependencyCheck: Self.readyDependencies,
+            mountPathExists: { _ in true }, managedMountPointIsActive: { _ in true },
+            attachmentIdentity: { _ in "ioregistry-0000000000000008" })
+        let initial = orchestrator.reconcile()
+        let id = try XCTUnwrap(initial.volumes.first { $0.deviceIdentifier == "disk4s13" }?.stableIdentity)
+        let dataPartitions = Dictionary(uniqueKeysWithValues: partitions.enumerated().map { ($0.element, UInt64(10 + $0.offset)) })
+        let registry = FormatTargetRegistry(partition: ["BSD Name": "disk4s13", "Whole": false],
+            whole: ["BSD Name": "disk4", "Whole": true],
+            transport: ["Physical Interconnect": "USB", "Physical Interconnect Location": "External"],
+            partitionID: 21, wholeID: 8, dataPartitions: dataPartitions)
+        let target = try XCTUnwrap(DriveEjectTarget(device: "disk4s13", disk: "disk4", registry: registry))
+        orchestrator.resolveEjectTarget = { _, _ in target }
+        var attempts = 0
+        var busy = true
+        orchestrator.ejectPhysicalDrive = { drive, flush in
+            attempts += 1
+            XCTAssertEqual(drive, target)
+            if busy { throw AppError(message: "Drive busy") }
+            try flush()
+            scanner.volumes = volumes.map { $0.parentWholeDisk == drive.disk
+                ? $0.copy(mountPoint: nil, isMounted: false, isWritable: false) : $0 }
+        }
+        XCTAssertEqual(orchestrator.ejectDrive(stableIdentity: id, token: "old").outcome, .rejected)
+        XCTAssertEqual(attempts, 0)
+        let blocked = orchestrator.ejectDrive(stableIdentity: id, token: target.token)
+        XCTAssertEqual(blocked.outcome, .failed)
+        XCTAssertTrue(blocked.state.lastError.contains("busy"))
+        XCTAssertEqual(blocked.state.volumes.count, volumes.count)
+        XCTAssertTrue(blocked.state.volumes.allSatisfy { $0.mode == .readWrite })
+        XCTAssertTrue(mounter.workerExitVolumes.isEmpty)
+        busy = false
+        mounter.workerExitError = AppError(message: "still flushing")
+        XCTAssertTrue(orchestrator.ejectDrive(stableIdentity: id, token: target.token).state.lastError.contains("flushing"))
+        mounter.workerExitError = nil
+        mounter.workerExitVolumes.removeAll()
+        let done = orchestrator.ejectDrive(stableIdentity: id, token: target.token)
+        XCTAssertEqual(done.outcome, .ejected)
+        XCTAssertEqual(done.state.lastError, "")
+        XCTAssertEqual(mounter.workerExitVolumes.map(\.deviceIdentifier).sorted(), partitions.sorted())
+        for snapshot in [done.state, orchestrator.reconcile()] {
+            XCTAssertEqual(snapshot.volumes.filter { $0.mode == .unmounted }.map(\.deviceIdentifier).sorted(), partitions.sorted())
+            XCTAssertEqual(snapshot.volumes.filter { $0.mode == .readWrite }.map(\.deviceIdentifier), ["disk7s2"])
+        }
+        XCTAssertTrue(mounter.calls.isEmpty)
+    }
+
+    func testFinderEjectSurvivesRescansAndReleasesOnlyTheRequestedPartition() throws {
+        let volumes = [1, 2].map { index in
+            DiskVolume.testVolume(
+                deviceIdentifier: "disk4s\(index)", diskUUID: "NTFS-\(index)", parentWholeDisk: "disk4",
+                volumeName: "Part\(index)", filesystemType: "ntfsaccess", filesystemName: "NTFS Access",
+                mountPoint: "/Volumes/Part\(index)", isMounted: true, isWritable: true
+            )
+        }
+        let scanner = FakeDiskScanner(volumes: volumes)
+        let mounter = FakeMounter(scanner: scanner)
+        let orchestrator = NTFSOrchestrator(
+            scanner: scanner, probe: FakeProbe(result: ProbeResult(safeForWrite: true, reason: "safe")),
+            mounter: mounter, mountPointWriteProbe: Self.successfulWriteProbe,
+            dependencyCheck: Self.readyDependencies, mountPathExists: { _ in true },
+            managedMountPointIsActive: { _ in true }, attachmentIdentity: { _ in "connection" }
+        )
+        XCTAssertEqual(orchestrator.reconcile().volumes.map(\.mode), [.readWrite, .readWrite])
+        orchestrator.driveEjections.record("disk4")
+        // Approval alone does not prove the disk unmounted.
+        XCTAssertEqual(orchestrator.reconcile().volumes.map(\.mode), [.readWrite, .readWrite])
+        scanner.volumes = volumes.map { $0.copy(mountPoint: nil, isMounted: false, isWritable: false) }
+        for _ in 0..<3 {
+            orchestrator.invalidateWriteProbeCache()
+            let result = orchestrator.reconcile()
+            XCTAssertEqual(result.health, .healthy)
+            XCTAssertEqual(result.lastError, "")
+            XCTAssertEqual(result.volumes.count, 2)
+            for state in result.volumes {
+                XCTAssertEqual(state.mode, .unmounted)
+                XCTAssertEqual(state.mountPoint, "")
+                XCTAssertTrue(state.reason.contains("User ejected"))
+                XCTAssertEqual(state.toDTO().presentationState, .ejected)
+                XCTAssertEqual(state.toDTO().statusColor, .gray)
+                XCTAssertEqual(state.toDTO().primaryAction, .retryMount)
+            }
+        }
+        XCTAssertTrue(mounter.calls.isEmpty)
+        let first = try XCTUnwrap(orchestrator.reconcile().volumes.first)
+        orchestrator.resetRetryState(for: first.stableIdentity)
+        let result = orchestrator.reconcileKnownVolume(stableIdentity: first.stableIdentity)
+        XCTAssertEqual(result.volumes.map(\.mode), [.readWrite, .unmounted])
+        XCTAssertEqual(orchestrator.reconcile().volumes.map(\.mode), [.readWrite, .unmounted])
+        XCTAssertEqual(mounter.calls, ["mountUsingRegisteredPersonality(disk4s1,false)"])
+    }
+
+    func testFinderEjectFollowsConnectionAcrossMissingInventoryButNotReplug() {
+        let volume = DiskVolume.testVolume(
+            deviceIdentifier: "disk4s2", diskUUID: "SAME-UUID", parentWholeDisk: "disk4",
+            filesystemType: "ntfsaccess", filesystemName: "NTFS Access",
+            mountPoint: nil, isMounted: false, isWritable: false
+        )
+        var attachment: String? = "original"
+        let scanner = FakeDiskScanner(volume: volume)
+        let mounter = FakeMounter(scanner: scanner)
+        let orchestrator = NTFSOrchestrator(
+            scanner: scanner, mounter: mounter, mountPointWriteProbe: Self.successfulWriteProbe,
+            dependencyCheck: Self.readyDependencies, attachmentIdentity: { _ in attachment }
+        )
+        orchestrator.driveEjections.record("disk7")
+        XCTAssertFalse(orchestrator.driveEjections.holds(volume))
+        orchestrator.driveEjections.record("/dev/rdisk4s2")
+        XCTAssertEqual(orchestrator.reconcile().volumes.first?.mode, .unmounted)
+        scanner.volumes = []
+        XCTAssertTrue(orchestrator.reconcile().volumes.isEmpty)
+        scanner.volumes = [volume]
+        attachment = nil
+        XCTAssertEqual(orchestrator.reconcile().volumes.first?.mode, .unmounted)
+        attachment = "original"
+        XCTAssertEqual(orchestrator.reconcile().volumes.first?.mode, .unmounted)
+        XCTAssertTrue(mounter.calls.isEmpty)
+        attachment = "reconnected"
+        XCTAssertEqual(orchestrator.reconcile().volumes.first?.mode, .readWrite)
+        XCTAssertEqual(mounter.calls, ["mountUsingRegisteredPersonality(disk4s2,false)"])
+    }
+
+    func testFinderEjectDuringRegisteredMountPreventsDirectAndReadOnlyFallbacks() {
+        let volume = DiskVolume.testVolume(
+            filesystemType: "ntfsaccess", filesystemName: "NTFS Access",
+            mountPoint: nil, isMounted: false, isWritable: false
+        )
+        let scanner = FakeDiskScanner(volume: volume)
+        let mounter = FakeMounter(scanner: scanner)
+        let orchestrator = NTFSOrchestrator(
+            scanner: scanner, probe: FakeProbe(result: ProbeResult(safeForWrite: true, reason: "safe")),
+            mounter: mounter, mountPointWriteProbe: Self.successfulWriteProbe,
+            dependencyCheck: Self.readyDependencies, attachmentIdentity: { _ in "connection" }
+        )
+        mounter.mountRegisteredPersonalityError = AppError(message: "eject in progress")
+        mounter.beforeRegisteredFailure = { [tracker = orchestrator.driveEjections] in tracker.record("disk4") }
+        let result = orchestrator.reconcile()
+        XCTAssertEqual(result.health, .healthy)
+        XCTAssertEqual(result.volumes.first?.toDTO().presentationState, .ejected)
+        XCTAssertEqual(mounter.calls, ["mountUsingRegisteredPersonality(disk4s1,false)"])
+    }
+
     func testSiblingRefreshNeverRemountsAnExplicitlyEjectedPartition() throws {
         for targeted in [true, false] {
             let volumes = [1, 2].map { index in
@@ -3001,7 +3178,7 @@ final class NTFSOrchestratorTests: XCTestCase {
             let next = orchestrator.reconcile()
             let ejected = try XCTUnwrap(next.volumes.first { $0.stableIdentity == sibling.stableIdentity })
             XCTAssertEqual(ejected.mode, .unmounted)
-            XCTAssertTrue(ejected.reason.contains("User unmounted"), ejected.reason)
+            XCTAssertTrue(ejected.reason.contains("User ejected this partition"), ejected.reason)
             XCTAssertTrue(mounter.calls.isEmpty, "targeted=\(targeted): \(mounter.calls)")
         }
     }
@@ -4316,6 +4493,7 @@ private class FakeMounter: VolumeMounting {
     var mountReadOnlyError: Error?
     var mountNativeReadOnlyError: Error?
     var mountRegisteredPersonalityError: Error?
+    var beforeRegisteredFailure: (() -> Void)?
     var registeredPersonalityMountsReadOnly = false
     var registeredPersonalityMountPointOverride: String?
     private let scanner: FakeDiskScanner
@@ -4372,6 +4550,7 @@ private class FakeMounter: VolumeMounting {
     func mountUsingRegisteredPersonality(deviceIdentifier: String, readOnly: Bool) throws {
         calls.append("mountUsingRegisteredPersonality(\(deviceIdentifier),\(readOnly))")
         if let mountRegisteredPersonalityError {
+            beforeRegisteredFailure?()
             throw mountRegisteredPersonalityError
         }
         let volume = scanner.volumes.first { $0.deviceIdentifier == deviceIdentifier } ?? scanner.volume

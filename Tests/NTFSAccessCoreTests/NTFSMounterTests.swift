@@ -1,8 +1,17 @@
 @testable import NTFSAccessCore
 import Darwin
+import DiskArbitration
 import XCTest
 
 final class NTFSMounterTests: XCTestCase {
+    func testBusyRefusalsFromDiskArbitrationAndFilesystem() {
+        for status in [Int32(truncatingIfNeeded: kDAReturnBusy), 0xc010] {
+            XCTAssertTrue(DiskArbitrationUnmountOutcome(status: status, message: nil).isBusy)
+        }
+        XCTAssertFalse(DiskArbitrationUnmountOutcome.success.isBusy)
+        XCTAssertFalse(DiskArbitrationUnmountOutcome(status: 0xc005, message: nil).isBusy)
+    }
+
     func testActiveWorkerOptionsRequireAnExactSetForTheRequestedMount() {
         let expected = [
             "allow_other",

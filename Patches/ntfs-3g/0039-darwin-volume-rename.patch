@@ -1,0 +1,84 @@
+--- a/src/lowntfs-3g.c
++++ b/src/lowntfs-3g.c
+@@ -667,6 +667,10 @@
+ static void ntfs_init(void *userdata __attribute__((unused)),
+ 			struct fuse_conn_info *conn)
+ {
++#if defined(__APPLE__) && defined(FUSE_ENABLE_SETVOLNAME)
++	if (!NVolReadOnly(ctx->vol))
++		FUSE_ENABLE_SETVOLNAME(conn);
++#endif
+ 	/* Darwin creation time is in stat replies; no legacy getxtimes callback. */
+ #ifdef FUSE_CAP_DONT_MASK
+ 		/* request umask not to be enforced by fuse */
+@@ -4427,7 +4431,59 @@
+ 	ntfs_close();
+ }
+ 
++#if defined(__APPLE__) && defined(FUSE_ENABLE_SETVOLNAME)
++static const char ntfsaccess_finder_marker[] __attribute__((used)) =
++	"NTFSAccessFinder=volume-rename-v1";
++
++/* Rename through the single mounted worker. Do not reopen a live device. */
++static void ntfsaccess_setvolname(fuse_req_t req, const char *name)
++{
++	const struct fuse_ctx *caller = fuse_req_ctx(req);
++	struct stat console;
++	ntfschar *label = NULL;
++	int length, err;
++
++	if (NVolReadOnly(ctx->vol)) {
++		err = EROFS;
++		goto done;
++	}
++	if (!caller || (caller->uid != 0 && caller->uid != geteuid()
++		    && (stat("/dev/console", &console) || console.st_uid != caller->uid))) {
++		err = EPERM;
++		goto done;
++	}
++	if (!name || !*name || !strcmp(name, ".") || !strcmp(name, "..")
++	    || name[0] == ' ' || name[strlen(name)-1] == ' ' || strchr(name, ',')
++	    || strpbrk(name, "/\\:*?\"<>|")) {
++		err = EINVAL;
++		goto done;
++	}
++	for (const unsigned char *p = (const unsigned char*)name; *p; p++)
++		if (*p < 32 || *p == 127) {
++			err = EINVAL;
++			goto done;
++		}
++	length = ntfs_mbstoucs(name, &label);
++	if (length <= 0 || length > 32) {
++		err = length > 32 ? ENAMETOOLONG : EINVAL;
++		goto done;
++	}
++	errno = 0;
++	if (ntfs_volume_rename(ctx->vol, label, length)
++	    || ntfs_inode_sync(ctx->vol->vol_ni))
++		err = ntfsaccess_io_errno();
++	else
++		err = ntfsaccess_sync_device();
++done:
++	free(label);
++	fuse_reply_err(req, err);
++}
++#endif
++
+ static struct fuse_lowlevel_ops ntfs_3g_ops = {
++#if defined(__APPLE__) && defined(FUSE_ENABLE_SETVOLNAME)
++	.setvolname	= ntfsaccess_setvolname,
++#endif
+ 	.lookup 	= ntfs_fuse_lookup,
+ 	.getattr	= ntfs_fuse_getattr,
+ 	.readlink	= ntfs_fuse_readlink,
+@@ -4737,6 +4793,10 @@
+ 		if (fuse_opt_add_arg(&args, "-odebug") == -1)
+ 			goto err;
+         
++#if defined(__APPLE__) && defined(FUSE_ENABLE_SETVOLNAME)
++	if (NVolReadOnly(ctx->vol))
++		ntfs_3g_ops.setvolname = NULL;
++#endif
+ 	se = fuse_lowlevel_new(&args , &ntfs_3g_ops, sizeof(ntfs_3g_ops), NULL);
+ 	if (!se)
+ 		goto err;

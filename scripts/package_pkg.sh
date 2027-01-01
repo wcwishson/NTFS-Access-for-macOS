@@ -173,7 +173,7 @@ done
   --component-plist "$COMPONENT_PLIST" \
   --scripts "$ROOT_DIR/Packaging/Scripts" \
   --identifier "com.ntfsaccess.pkg.component" \
-  --version "1.0.3" \
+  --version "1.0.4" \
   --ownership recommended \
   --filter '\.DS_Store$' \
   --filter '(^|/)\._' \

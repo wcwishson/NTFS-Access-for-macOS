@@ -36,8 +36,8 @@ final class PackagingMetadataTests: XCTestCase {
 
     func testMenuAppDashboardUsesExistingXPCAndKeepsAccessoryQuitMenu() throws {
         let appController = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/NTFSMenuApp/AppController.swift"), encoding: .utf8)
-        let dashboardController = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/NTFSMenuApp/VolumeDashboardWindowController.swift"), encoding: .utf8)
-        let launchPreferences = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/NTFSMenuApp/AppLaunchPreferences.swift"), encoding: .utf8)
+        let dashboardController = try dashboardSources()
+        let launchPreferences = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/NTFSAccessControl/AppLaunchPreferences.swift"), encoding: .utf8)
         let viewModel = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/NTFSMenuApp/VolumeStatusViewModel.swift"), encoding: .utf8)
         let appPackageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_app.sh"), encoding: .utf8)
 
@@ -55,22 +55,30 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(appController.contains("applicationShouldHandleReopen"))
         XCTAssertTrue(appController.contains("dashboardDidClose"))
         XCTAssertTrue(appController.contains("statusMenu.addItem(quitItem)"))
+        XCTAssertTrue(appController.contains("applicationMenu.install()"))
         XCTAssertTrue(appController.contains("showDashboardWindow()"))
         XCTAssertTrue(dashboardController.contains("NSWindowDelegate"))
         XCTAssertTrue(dashboardController.contains("windowWillClose"))
-        XCTAssertTrue(dashboardController.contains("windowDidResize"))
-        XCTAssertTrue(dashboardController.contains("FlippedDocumentView"))
-        XCTAssertTrue(dashboardController.contains("updateRowsDocumentFrame"))
-        XCTAssertTrue(dashboardController.contains("rowsStack.fittingSize"))
-        XCTAssertTrue(dashboardController.contains("scrollView.contentSize.width"))
-        XCTAssertTrue(dashboardController.contains("Fix"))
-        XCTAssertTrue(dashboardController.contains("Rescan"))
-        XCTAssertTrue(dashboardController.contains("Start with this Mac"))
-        XCTAssertTrue(dashboardController.contains("Start minimized"))
-        XCTAssertTrue(dashboardController.contains("handleStartWithMacToggle"))
-        XCTAssertTrue(dashboardController.contains("handleStartMinimizedToggle"))
-        XCTAssertTrue(dashboardController.contains("Open in Finder"))
-        XCTAssertTrue(dashboardController.contains("Details"))
+        XCTAssertTrue(dashboardController.contains("displayMode = .iconAndLabel"))
+        XCTAssertEqual(dashboardController.components(separatedBy: "ToolbarSpacer(.fixed").count - 1, 2)
+        XCTAssertTrue(dashboardController.contains("NavigationSplitView(columnVisibility: $model.columnVisibility)"))
+        XCTAssertTrue(dashboardController.contains(".toolbar(removing: .sidebarToggle)"))
+        XCTAssertTrue(dashboardController.contains("window.addTitlebarAccessoryViewController"))
+        XCTAssertTrue(dashboardController.contains("accessory.layoutAttribute = .leading"))
+        XCTAssertTrue(dashboardController.contains("Button(action: model.toggleSidebar)"))
+        XCTAssertTrue(dashboardController.contains("#selector(toggleSidebar), key: \"s\""))
+        XCTAssertTrue(dashboardController.contains("NSApp.mainMenu = bar"))
+        XCTAssertTrue(dashboardController.contains(".popover(isPresented: $model.settingsOpen)"))
+        for feature in ["NSHostingController", "DashboardView", "ScrollView", "DriveGroupView", "DriveStorage.read",
+                        "NavigationSplitView", ".listStyle(.sidebar)", "List(selection:", ".toolbar", ".glassProminent",
+                        "GlassEffectContainer", "accessibilityReduceMotion", "sidebarSelection",
+                        "Fix", "Rescan", "Start with this Mac", "Start minimized", "setStartWithMacEnabled",
+                        "setStartMinimized", "Open in Finder", "Details", "com.apple.DiskUtility", "DashboardSettings"] {
+            XCTAssertTrue(dashboardController.contains(feature), feature)
+        }
+        XCTAssertFalse(dashboardController.contains("partitionDisk"))
+        XCTAssertFalse(dashboardController.contains("splitPartition"))
+        XCTAssertFalse(dashboardController.contains("URLSession"))
         XCTAssertTrue(launchPreferences.contains("StartMinimizedAtLogin"))
         XCTAssertTrue(launchPreferences.contains("print-disabled"))
         XCTAssertTrue(launchPreferences.contains("enabled|disabled"))
@@ -214,7 +222,7 @@ final class PackagingMetadataTests: XCTestCase {
     }
 
     func testPackageVersionMetadataIsConsistentForCurrentBuild() throws {
-        let expectedVersion = "1.0.3"
+        let expectedVersion = "1.0.4"
         let appPackageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_app.sh"), encoding: .utf8)
         let packageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_pkg.sh"), encoding: .utf8)
         let distribution = try String(contentsOf: repositoryRoot().appendingPathComponent("Packaging/distribution.xml"), encoding: .utf8)
@@ -331,7 +339,16 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(source.contains("unmounted, external, writable partition"))
         XCTAssertTrue(source.contains("openStableFormatTarget"))
         XCTAssertTrue(source.contains("target.inheritedPath"))
-        XCTAssertFalse(source.contains("DevicePathResolver.diskGeometry(for: deviceArgument)\n        }\n\n        func run"))
+        XCTAssertFalse(source.contains("DevicePathResolver.diskGeometry("))
+        let inspection = try XCTUnwrap(source.range(of: "formatGeometry(for: deviceArgument)"))
+        let binding = try XCTUnwrap(source.range(of: "openStableFormatTarget(for: geometry)"))
+        let recheck = try XCTUnwrap(source.range(of: "formatGeometry(for: geometry.blockDevicePath)"))
+        let verification = try XCTUnwrap(source.range(of: "target.verifyMatches(currentGeometry)"))
+        let execution = try XCTUnwrap(source.range(of: "Shell.runChecked("))
+        XCTAssertLessThan(inspection.lowerBound, binding.lowerBound)
+        XCTAssertLessThan(binding.lowerBound, recheck.lowerBound)
+        XCTAssertLessThan(recheck.lowerBound, verification.lowerBound)
+        XCTAssertLessThan(verification.lowerBound, execution.lowerBound)
     }
 
     func testInstallScriptsConsolidateMenuAppInstances() throws {
@@ -1679,40 +1696,28 @@ final class PackagingMetadataTests: XCTestCase {
 
     func testMenuAppContainsDashboardAndRecoveryGuidanceStrings() throws {
         let appController = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/NTFSMenuApp/AppController.swift"), encoding: .utf8)
-        let dashboard = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/NTFSMenuApp/VolumeDashboardWindowController.swift"), encoding: .utf8)
+        let dashboard = try dashboardSources()
         let viewModel = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/NTFSMenuApp/VolumeStatusViewModel.swift"), encoding: .utf8)
 
         XCTAssertTrue(appController.contains("showDashboard"))
         XCTAssertTrue(dashboard.contains("No external NTFS drives connected."))
         XCTAssertTrue(dashboard.contains("DriveGroupView"))
-        XCTAssertTrue(dashboard.contains("Healthy"))
-        XCTAssertFalse(dashboard.contains("NSProgressIndicator"))
+        XCTAssertTrue(dashboard.contains("DriveOverview("))
+        XCTAssertTrue(dashboard.contains("volumeDetails(chosen)"))
+        XCTAssertFalse(dashboard.contains("DriveInfoSheet"))
+        XCTAssertFalse(dashboard.contains("info.circle"))
+        XCTAssertTrue(dashboard.contains("if row.needsSeparateFix"))
+        XCTAssertFalse(dashboard.contains("let statusButton ="))
+        for feature in ["ProgressView()", "accessibilityLabel", "row.mountButtonTitle", "toggleMount(row:",
+                        "Eject All", "Mount All", "ejectDrive(containing:", "mountAll(", "readyForBulkMount",
+                        "storageBar(", "availableBytes", "selectedVolume", "selectedDisk", "spaceGeneration",
+                        "DriveGroup.group", "rightToLeft", "DashboardLanguage", "ShowTips"] {
+            XCTAssertTrue(dashboard.contains(feature), feature)
+        }
+        XCTAssertTrue(viewModel.contains("Mounting…"))
+        XCTAssertTrue(viewModel.contains("Ejecting…"))
+        XCTAssertTrue(viewModel.contains("case .ejecting: \"Eject\""))
         XCTAssertFalse(dashboard.contains("operationLabel"))
-        XCTAssertTrue(dashboard.contains("window.maxSize = NSSize(width: DashboardLayout.windowMaxWidth, height: DashboardLayout.windowMaxHeight)"))
-        XCTAssertTrue(dashboard.contains("static let windowWidth: CGFloat = 720"))
-        XCTAssertTrue(dashboard.contains("static let windowMaxWidth: CGFloat = 900"))
-        XCTAssertTrue(dashboard.contains("compactMessage"))
-        XCTAssertTrue(dashboard.contains("compactReason"))
-        XCTAssertTrue(dashboard.contains("maximumNumberOfLines = 1"))
-        XCTAssertTrue(dashboard.contains("Rescan"))
-        XCTAssertTrue(dashboard.contains("Open in Finder"))
-        XCTAssertTrue(dashboard.contains("Eject"))
-        XCTAssertTrue(dashboard.contains("Details"))
-        XCTAssertTrue(dashboard.contains("handleEject"))
-        XCTAssertTrue(dashboard.contains("autohidesScrollers = true"))
-        XCTAssertTrue(dashboard.contains("widthAnchor.constraint(equalTo: rowsStack.widthAnchor)"))
-        XCTAssertTrue(dashboard.contains("renderedRowsSignature"))
-        XCTAssertTrue(dashboard.contains("renderedRowsMinimumHeight"))
-        XCTAssertTrue(dashboard.contains("guard signature != renderedRowsSignature else"))
-        XCTAssertTrue(dashboard.contains("DashboardLayout.documentHeight(for: groups)"))
-        XCTAssertTrue(dashboard.contains("minimumContentHeight"))
-        XCTAssertTrue(dashboard.contains("max(rowsStack.fittingSize.height, renderedRowsMinimumHeight)"))
-        XCTAssertFalse(dashboard.contains("rowsStack.bottomAnchor.constraint(equalTo: rowsDocumentView.bottomAnchor)"))
-        XCTAssertTrue(dashboard.contains("heightAnchor.constraint(greaterThanOrEqualToConstant: DashboardLayout.volumeRowMinHeight)"))
-        XCTAssertTrue(dashboard.contains("widthAnchor.constraint(equalToConstant: DashboardLayout.statusButtonWidth)"))
-        XCTAssertTrue(dashboard.contains("widthAnchor.constraint(equalToConstant: DashboardLayout.openButtonWidth)"))
-        XCTAssertTrue(dashboard.contains("widthAnchor.constraint(equalToConstant: DashboardLayout.ejectButtonWidth)"))
-        XCTAssertTrue(dashboard.contains("widthAnchor.constraint(equalToConstant: DashboardLayout.detailsButtonWidth)"))
         XCTAssertTrue(viewModel.contains("Full Disk Access"))
         XCTAssertTrue(viewModel.contains("remove it from the list"))
         XCTAssertTrue(viewModel.contains("new privacy identity"))
@@ -1720,7 +1725,13 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(viewModel.contains("Windows cleanup"))
         XCTAssertTrue(viewModel.contains("repairVolume"))
         XCTAssertTrue(viewModel.contains("ejectVolume"))
-        XCTAssertTrue(viewModel.contains("return \"Fix\""))
+        XCTAssertTrue(viewModel.contains("mountPoint.isEmpty ? \"Mount\" : \"Eject\""))
+        XCTAssertTrue(viewModel.contains("return \"Ejected\""))
+        XCTAssertFalse(viewModel.contains("\"Unmounted\""))
+        XCTAssertTrue(dashboard.contains("if !row.mountPoint.isEmpty"))
+        XCTAssertTrue(dashboard.contains(".disabled(row.activity != nil)"))
+        XCTAssertTrue(dashboard.contains(".disabled(!row.canToggleMount || busy)"))
+        XCTAssertTrue(dashboard.contains(".disabled(busy || !VolumeStatusRow.canEjectAll(group.rows))"))
         let cli = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/ntfsaccessctl/main.swift"), encoding: .utf8)
         XCTAssertTrue(cli.contains("list-volumes --verbose") || cli.contains("PARENT_WHOLE_DISK_NAME"))
         XCTAssertTrue(cli.contains("repair-volume"))
@@ -1729,6 +1740,28 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(cli.contains("ejectVolumeSync"))
         XCTAssertFalse(viewModel.localizedCaseInsensitiveContains("keychain"))
         XCTAssertFalse(dashboard.localizedCaseInsensitiveContains("keychain"))
+    }
+
+    func testOfflineDashboardTranslationsHaveMatchingColumns() throws {
+        let source = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/NTFSMenuApp/DashboardStrings.swift"), encoding: .utf8)
+        let labels = source.split(separator: "\n").filter { $0.contains("|") && !$0.contains("//") && !$0.contains("components(") }
+        XCTAssertGreaterThan(labels.count, 50)
+        var keys = Set<String>()
+        for line in labels {
+            let fields = line.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+            XCTAssertTrue(keys.insert(fields[0]).inserted, fields[0])
+            XCTAssertEqual(fields.count, 6, fields[0])
+            XCTAssertFalse(fields.contains(""), fields[0])
+        }
+        for key in ["Eject", "Mount All", "Disk Utility", "Language", "Settings", "Available", "Service unavailable"] {
+            XCTAssertTrue(keys.contains(key), key)
+        }
+    }
+
+    private func dashboardSources() throws -> String {
+        try ["VolumeDashboardWindowController", "DashboardView", "DriveGroupView", "DriveOverview", "DashboardStrings", "DashboardMenu"].map {
+            try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/NTFSMenuApp/\($0).swift"), encoding: .utf8)
+        }.joined(separator: "\n")
     }
 
     private func readPlist(_ relativePath: String) throws -> [String: Any] {

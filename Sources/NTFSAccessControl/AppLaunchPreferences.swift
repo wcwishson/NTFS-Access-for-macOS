@@ -4,8 +4,8 @@ import NTFSAccessCore
 import NTFSAccessShared
 
 @MainActor
-final class AppLaunchPreferences {
-    static let shared = AppLaunchPreferences()
+package final class AppLaunchPreferences {
+    package static let shared = AppLaunchPreferences()
 
     private let defaults: UserDefaults
     private let fileManager: FileManager
@@ -13,19 +13,19 @@ final class AppLaunchPreferences {
     private let launchAgentPlistPath = "/Library/LaunchAgents/com.ntfsaccess.menu.plist"
     private let startMinimizedKey = "StartMinimizedAtLogin"
 
-    init(defaults: UserDefaults = .standard, fileManager: FileManager = .default) {
+    package init(defaults: UserDefaults = .standard, fileManager: FileManager = .default) {
         self.defaults = defaults
         self.fileManager = fileManager
     }
 
-    var configuration: AppLaunchConfiguration {
+    package var configuration: AppLaunchConfiguration {
         AppLaunchConfiguration(
             startWithMacEnabled: isStartWithMacEnabled(),
             startMinimized: storedStartMinimized
         )
     }
 
-    var startMinimized: Bool {
+    package var startMinimized: Bool {
         configuration.startMinimized
     }
 
@@ -41,11 +41,11 @@ final class AppLaunchPreferences {
         return disabledState(from: output).map { !$0 } ?? true
     }
 
-    func setStartWithMacEnabled(_ enabled: Bool) throws {
+    package func setStartWithMacEnabled(_ enabled: Bool) throws {
         try apply(configuration.settingStartWithMacEnabled(enabled))
     }
 
-    func setStartMinimized(_ enabled: Bool) throws {
+    package func setStartMinimized(_ enabled: Bool) throws {
         try apply(configuration.settingStartMinimized(enabled))
     }
 
