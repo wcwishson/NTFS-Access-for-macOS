@@ -229,7 +229,7 @@ public final class NTFSMounter: VolumeMounting, BoundWriteSafetyMounting {
             Self.mountAttachmentIdentity(forBSDName: volume.deviceIdentifier)
         }
         self.mountVolumeResolver = mountVolumeResolver ?? { deviceIdentifier in
-            try DiskScanner().info(for: deviceIdentifier)
+            try DiskScanner().attachmentInfo(for: deviceIdentifier)
         }
         self.nativeReadOnlyMountPerformer = nativeReadOnlyMountPerformer
             ?? Self.performObjectBoundNativeReadOnlyMount

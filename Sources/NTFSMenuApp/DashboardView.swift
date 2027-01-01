@@ -20,6 +20,12 @@ struct DashboardView: View {
                     DriveGroupView(model: model, group: group, selectedVolume: model.selectedVolume)
                         .id(model.sidebarSelection)
                         .transition(.opacity)
+                } else if let incoming = model.arrivals.first {
+                    VStack(spacing: 12) {
+                        ProgressView().controlSize(.large)
+                        Text(verbatim: incoming.title).font(.title2.bold())
+                        Text(t(incoming.status)).foregroundStyle(.secondary)
+                    }.accessibilityElement(children: .combine)
                 } else {
                     emptyView
                 }
@@ -87,6 +93,7 @@ struct DashboardView: View {
         case .unavailable: return t("Service unavailable")
         default: text = t("Needs attention")
         }
+        if let incoming = model.arrivals.first { return t(incoming.status) }
         let rows = model.snapshot.rows
         if let activity = rows.first(where: { $0.activity != nil })?.activity { return t(activity.rawValue) }
         if model.snapshot.isLoading { return t("Scanning") }
@@ -104,6 +111,20 @@ struct DashboardView: View {
     private var sidebar: some View {
         List(selection: selection) {
             Section(t("External")) {
+                ForEach(model.arrivals) { incoming in
+                    HStack {
+                        Image(systemName: "externaldrive.fill").foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: incoming.title).lineLimit(1).truncationMode(.middle)
+                            Text(t(incoming.status)).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                        ProgressView().controlSize(.small)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("connecting-" + incoming.device)
+                    .disabled(true)
+                }
                 ForEach(model.groups) { group in
                     let drive = DashboardSelection(disk: group.id, volume: nil)
                     Label {

@@ -222,7 +222,7 @@ final class PackagingMetadataTests: XCTestCase {
     }
 
     func testPackageVersionMetadataIsConsistentForCurrentBuild() throws {
-        let expectedVersion = "1.0.4"
+        let expectedVersion = "1.0.5"
         let appPackageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_app.sh"), encoding: .utf8)
         let packageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_pkg.sh"), encoding: .utf8)
         let distribution = try String(contentsOf: repositoryRoot().appendingPathComponent("Packaging/distribution.xml"), encoding: .utf8)

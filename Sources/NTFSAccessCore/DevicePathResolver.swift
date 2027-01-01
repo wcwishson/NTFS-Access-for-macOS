@@ -702,14 +702,22 @@ public enum DevicePathResolver {
         access: MountDeviceAccess,
         nodeKind: MountTargetNodeKind = .block,
         inheritedDescriptor: Int32 = 3,
-        geometryResolver: (String) throws -> DiskDeviceGeometry = diskGeometry
+        geometryResolver: ((String) throws -> DiskDeviceGeometry)? = nil
     ) throws -> BoundDiskDevice {
         try openStableMountTarget(
             for: expectedVolume,
             access: access,
             nodeKind: nodeKind,
             inheritedDescriptor: inheritedDescriptor,
-            geometryResolver: geometryResolver,
+            geometryResolver: geometryResolver ?? { path in
+                if expectedVolume.volumeUUID == nil, expectedVolume.mediaUUID == nil,
+                   let snapshot = try NativeMountMetadata.read(expectedVolume.deviceIdentifier) {
+                    return try diskGeometry(from: snapshot.attributes, blockDevicePath: path,
+                                            attachmentIdentity: snapshot.attachment,
+                                            parentFingerprint: snapshot.fingerprint)
+                }
+                return try diskGeometry(for: path)
+            },
             operations: .live
         )
     }

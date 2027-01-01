@@ -16,7 +16,7 @@ public struct DriveStorage: Equatable, Sendable, Encodable {
     // identity local to this attachment, out of dashboard JSON and reports.
     package struct Attachment: Equatable, Sendable {
         let diskID: UInt64
-        let partitionID: UInt64
+        package let partitionID: UInt64
     }
     package let attachment: Attachment
 

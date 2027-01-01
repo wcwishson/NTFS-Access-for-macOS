@@ -6,6 +6,8 @@ Branchez un disque NTFS utilisé sous Windows à votre Mac et ouvrez-le dans le 
 
 [English](../../README.md) · [العربية](README.ar.md) · [中文](README.zh.md) · Français · [Русский](README.ru.md) · [Español](README.es.md)
 
+**Nouveautés de la version 1.0.5** · Quand vous rebranchez un disque, il apparaît dans la barre latérale pendant que macOS le prépare. Si le câble est resté branché, le bouton **Monter** permet de retrouver plus vite un volume NTFS éjecté.
+
 ![Le volume Projects du disque d’exemple Portable SSD est prêt pour la lecture et l’écriture](../images/window-fr.png)
 
 Choisissez **`NTFSAccess-installer.pkg`**. Si [macFUSE](https://macfuse.github.io/) fonctionne déjà sur votre Mac, conservez-le.
@@ -18,7 +20,8 @@ Vous utilisez un disque Mac sous Windows ? Essayez [APFS Access for Windows](htt
 2. Installez [macFUSE](https://macfuse.github.io/) si nécessaire. Suivez les demandes d’autorisation de macOS et redémarrez si le système vous le demande.
 3. Ouvrez le paquet dans le Finder et autorisez l’installation avec un compte administrateur. Le paquet comprend l’app, le service en arrière-plan et l’option de formatage pour Utilitaire de disque.
 4. Activez **NTFS Access** dans **Réglages Système > Confidentialité et sécurité > Accès complet au disque**. Vérifiez ce réglage après chaque mise à jour.
-5. Branchez le disque. Cliquez sur l’icône dans la barre des menus, puis sur un volume. Quand **Lecture et écriture** apparaît en vert, cliquez sur **Ouvrir**. Le volume figure aussi dans **Emplacements** dans le Finder.
+5. Branchez le disque et cliquez sur l’icône NTFS Access dans la barre des menus. La barre latérale peut afficher **Analyse en cours** puis **Montage…**. Laissez le disque branché.
+6. Sélectionnez le volume sous le nom du disque. Quand **Lecture et écriture** apparaît en vert, cliquez sur **Ouvrir**. Le volume figure aussi dans **Emplacements** dans le Finder.
 
 L’app est signée localement. Le paquet d’installation est sans signature ni notarisation Apple. macOS peut bloquer l’installation ou demander votre accord. Utilisez la page officielle du projet et vérifiez la somme SHA-256.
 
@@ -43,7 +46,9 @@ L’app suit macOS par défaut. Dans **Réglages > Langue**, choisissez l’angl
 
 ## Mises à jour et confidentialité
 
-Par défaut, l’app interroge GitHub chaque semaine sans transmettre les noms de fichiers, les informations des disques ou les journaux. Désactivez cette vérification dans **Réglages** pour rester hors ligne. **Rechercher des mises à jour** lance une vérification immédiate. **Voir la version** ouvre GitHub pour télécharger et installer la mise à jour à votre convenance.
+**Vous utilisez la version 1.0.4 ?** Dans **Réglages**, cliquez sur **Rechercher des mises à jour**, puis sur **Voir la version 1.0.5**. Téléchargez **`NTFSAccess-installer.pkg`** sur GitHub. Attendez la fin des transferts, éjectez les disques NTFS et ouvrez le paquet. La recherche est automatique, mais vous lancez vous-même l’installation.
+
+Par défaut, l’app interroge GitHub chaque semaine sans transmettre les noms de fichiers, les informations des disques ou les journaux. Désactivez cette vérification dans **Réglages** pour rester hors ligne.
 
 ## Dépannage
 

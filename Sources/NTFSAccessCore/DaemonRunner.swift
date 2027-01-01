@@ -15,6 +15,8 @@ public final class DaemonRunner: @unchecked Sendable {
     private var signalIntSource: DispatchSourceSignal?
     private var signalTermSource: DispatchSourceSignal?
     private var diskSession: DASession?
+    // Accessed only by Disk Arbitration and timers on the main run loop.
+    private var arrivals = MountArrivalBatch()
     private var scanWorkScheduled = false
     private var scanQueued = false
     private var scanQueuedAtNanoseconds: UInt64?
@@ -447,6 +449,53 @@ public final class DaemonRunner: @unchecked Sendable {
         DASessionScheduleWithRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
     }
 
+    fileprivate func appeared(_ disk: DADisk) {
+        guard let bsd = DADiskGetBSDName(disk) else { handleDiskAppeared(); return }
+        let name = String(cString: bsd)
+        let automatic = (DADiskCopyDescription(disk) as NSDictionary?).map(
+            MountArrivalBatch.expectsAutomaticMount
+        ) ?? false
+        guard let ticket = arrivals.add(name, automatic: automatic) else { return }
+        // This batch will run a full scan. Supersede the startup/periodic
+        // timer so it cannot start a competing scan during auto-mount.
+        requestLock.lock()
+        initialScanPending = false
+        periodicScanGeneration &+= 1
+        diskEventRequiresInvalidation = true
+        requestLock.unlock()
+        // The whole disk often arrives just before its NTFS partitions.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.coalescedScanDebounceDelay) { [weak self] in
+            self?.finishArrivals(ticket, expired: false)
+        }
+        // Auto-mount can be disabled or fail without a path notification.
+        // Never block manual operations, the eject callback, or the scan queue.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.finishArrivals(ticket, expired: true)
+        }
+    }
+
+    fileprivate func changed(_ disk: DADisk) {
+        if let ticket = arrivals.ticket, let bsd = DADiskGetBSDName(disk) {
+            let mounted = (DADiskCopyDescription(disk) as NSDictionary?)?[kDADiskDescriptionVolumePathKey] != nil
+            let wasWaiting = !arrivals.awaitingMount.isEmpty
+            if arrivals.absorbsChange(String(cString: bsd), mounted: mounted) {
+                if wasWaiting && mounted { finishArrivals(ticket, expired: false) }
+                return
+            }
+        }
+        handleDiskDescriptionChanged()
+    }
+
+    fileprivate func disappeared() {
+        // A full disappearance scan replaces any outstanding arrival scan.
+        arrivals = MountArrivalBatch()
+        handleDiskDisappeared()
+    }
+
+    private func finishArrivals(_ ticket: UUID, expired: Bool) {
+        if arrivals.finish(ticket, expired: expired) { handleDiskAppeared() }
+    }
+
     func handleDiskAppeared() {
         handleDiskEvent(reason: "disk appeared")
     }
@@ -505,25 +554,25 @@ private func daemonRunnerFromContext(_ context: UnsafeMutableRawPointer?) -> Dae
     return Unmanaged<DaemonRunner>.fromOpaque(context).takeUnretainedValue()
 }
 
-private let daemonDiskAppearedCallback: DADiskAppearedCallback = { _, context in
+private let daemonDiskAppearedCallback: DADiskAppearedCallback = { disk, context in
     guard let runner = daemonRunnerFromContext(context) else {
         return
     }
-    runner.handleDiskAppeared()
+    runner.appeared(disk)
 }
 
 private let daemonDiskDisappearedCallback: DADiskDisappearedCallback = { _, context in
     guard let runner = daemonRunnerFromContext(context) else {
         return
     }
-    runner.handleDiskDisappeared()
+    runner.disappeared()
 }
 
-private let daemonDiskDescriptionChangedCallback: DADiskDescriptionChangedCallback = { _, _, context in
+private let daemonDiskDescriptionChangedCallback: DADiskDescriptionChangedCallback = { disk, _, context in
     guard let runner = daemonRunnerFromContext(context) else {
         return
     }
-    runner.handleDiskDescriptionChanged()
+    runner.changed(disk)
 }
 
 private let daemonDiskEjectApprovalCallback: DADiskEjectApprovalCallback = { disk, context in

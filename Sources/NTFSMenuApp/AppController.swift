@@ -31,6 +31,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private lazy var applicationMenu = DashboardMenu(model: dashboard)
     private var updateTimer: Timer?
     private var pollTimer: Timer?
+    private let arrivalMonitor = DriveArrivalMonitor()
     private var dashboard: DriveDashboard { dashboardWindowController.dashboard }
     private var lastHealth: ServiceHealth?
     private var lastKnownNotificationsEnabled = true
@@ -54,6 +55,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         configureStatusItem()
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(reloadPreferences),
             name: DashboardPreferences.changed, object: nil)
+        arrivalMonitor.start(dashboard)
         startPolling()
         checkIfDue()
         updateTimer = Timer.scheduledTimer(timeInterval: 6 * 3600, target: self,
@@ -65,6 +67,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        arrivalMonitor.stop()
         pollTimer?.invalidate()
         updateTimer?.invalidate()
         DistributedNotificationCenter.default().removeObserver(self)

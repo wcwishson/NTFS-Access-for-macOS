@@ -1,29 +1,26 @@
-NTFS Access 1.0.4 gives you a new dashboard in six languages. Drives you eject in Finder stay ejected, and Disk Utility can format an external drive as NTFS without waiting for a second scan.
+NTFS Access 1.0.5 brings external NTFS drives back to Finder faster. You can now see a drive in the sidebar while macOS is still getting it ready.
 
 ### Download
 
-**[Download `NTFSAccess-installer.pkg`](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/download/v1.0.4/NTFSAccess-installer.pkg)** · Apple silicon · macOS 13 or later · [macFUSE](https://macfuse.github.io/) required
+**[Download `NTFSAccess-installer.pkg`](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/download/v1.0.5/NTFSAccess-installer.pkg)** · Apple silicon · macOS 13 or later · [macFUSE](https://macfuse.github.io/) required
 
-**Coming from 1.0.3 or earlier?** Wait for file transfers to finish, eject your NTFS drives and open the new installer. Keep your existing macFUSE installation if it’s working. Check **System Settings > Privacy & Security > Full Disk Access > NTFS Access**, then reconnect your drive. The app is locally signed. The installer is unsigned and has not been notarized by Apple.
+**Updating from 1.0.4?** Choose **Settings > Check for updates** and click **View update 1.0.5** to open this page. Download the installer above. Finish any transfers, eject your NTFS drives and run the installer. Keep macFUSE if it’s already working. Check **System Settings > Privacy & Security > Full Disk Access > NTFS Access** before reconnecting your drive.
 
-### What’s New in 1.0.4
+The app is locally signed. The installer is unsigned and has not been notarized by Apple.
 
-- **Find a drive or a volume at a glance.** Select a drive for SMART health and USB connection details when available. Select a volume for its free space, format and Finder location.
-- **Mount and eject from one button.** See progress as soon as you click. **Mount All** brings back eligible NTFS volumes. **Eject All** ejects the whole drive, including other formats.
-- **Work in Finder.** Rename writable volumes, keep spaces in names and rescan without bringing back a drive you just ejected.
-- **Choose your language.** Open **Settings > Language** for English, Arabic, Chinese, French, Russian or Spanish. On macOS 14 and later, the sidebar button stays beside the window controls.
+### What’s New in 1.0.5
 
-![Projects selected on a sample SSD in the new dashboard](https://raw.githubusercontent.com/wcwishson/NTFS-Access-for-macOS/v1.0.4/docs/images/window.png)
+- **See what’s happening when you plug in a drive.** The sidebar can show **Scanning** while macOS identifies the drive, then **Mounting…** as the volume connects.
+- **Use an ejected volume again.** If the cable is still connected, click **Mount**. The app now skips repeated lookups so you can get back to your files sooner.
+- **Know when you can save.** Wait for green **Read/write**, then click **Open** to work in Finder. NTFS Access still checks the drive before enabling writes. If you see a warning, follow the message on the volume.
 
-- **Format in Disk Utility.** Choosing **Windows NT File System (NTFS Access)** now avoids a second disk scan that could time out. Erasing deletes data. Resizing NTFS partitions remains unsupported.
-- **Check for updates.** Weekly GitHub checks are on by default. Turn them off in **Settings** or use **Check for updates** whenever you like. You choose when to install.
-- **Use Terminal or an agent.** Run `ntfsaccessctl dashboard --json` to see available actions. See the [command guide](https://github.com/wcwishson/NTFS-Access-for-macOS/blob/v1.0.4/docs/command-line.md) for examples.
+![Projects selected on a sample SSD and ready to open in Finder](https://raw.githubusercontent.com/wcwishson/NTFS-Access-for-macOS/v1.0.5/docs/images/window.png)
 
-[Quick Start and troubleshooting](https://github.com/wcwishson/NTFS-Access-for-macOS/blob/v1.0.4/README.md)
+[Quick Start and troubleshooting](https://github.com/wcwishson/NTFS-Access-for-macOS/blob/v1.0.5/README.md) · [Command guide](https://github.com/wcwishson/NTFS-Access-for-macOS/blob/v1.0.5/docs/command-line.md)
 
 **Installer SHA-256**
 
-`644ad2a056e9be43eaa0c15a33e5c0c43063b2c909e0e7ef9a0b09e859b84fad`
+`6a8ee1eca82c717f66e096a48f8475b31a4a72a910dfba468c98fcb75e120b52`
 
 ---
 
@@ -32,27 +29,23 @@ NTFS Access 1.0.4 gives you a new dashboard in six languages. Drives you eject i
 
 <div dir="rtl">
 
-يقدّم NTFS Access 1.0.4 نافذة جديدة بست لغات. تبقى الأقراص التي أخرجتها من Finder خارج الخدمة حتى تعيد تركيبها، وعولجت مشكلة انتهاء المهلة عند التهيئة في أداة القرص.
+يتيح لك NTFS Access 1.0.5 العودة إلى ملفاتك في Finder بسرعة أكبر. يظهر القرص الخارجي في الشريط الجانبي بينما يجهّزه macOS.
 
 ### التنزيل
 
-**[تنزيل `NTFSAccess-installer.pkg`](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/download/v1.0.4/NTFSAccess-installer.pkg)** · شريحة Apple · ‏macOS 13 أو أحدث · يتطلب [macFUSE](https://macfuse.github.io/)
+**[تنزيل `NTFSAccess-installer.pkg`](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/download/v1.0.5/NTFSAccess-installer.pkg)** · شريحة Apple · ‏macOS 13 أو أحدث · يتطلب [macFUSE](https://macfuse.github.io/)
 
-**هل تحدّث من الإصدار 1.0.3 أو أقدم؟** انتظر انتهاء النسخ وأخرج أقراص NTFS وافتح حزمة التثبيت. احتفظ بنسخة macFUSE الحالية إذا كانت تعمل. تحقق من إذن الوصول الكامل إلى القرص لتطبيق NTFS Access قبل إعادة توصيل القرص. الحزمة غير موقّعة ولم توثّقها Apple.
+**هل تحدّث من الإصدار 1.0.4 أو أقدم؟** انتظر انتهاء النسخ وأخرج أقراص NTFS وافتح حزمة التثبيت. احتفظ بنسخة macFUSE الحالية إذا كانت تعمل. تحقق من إذن الوصول الكامل إلى القرص لتطبيق NTFS Access قبل إعادة توصيل القرص. الحزمة غير موقّعة ولم توثّقها Apple.
 
-### الجديد في الإصدار 1.0.4
+### الجديد في الإصدار 1.0.5
 
-- اختر القرص لعرض حالة SMART وبيانات اتصال USB عند توفرها، أو اختر وحدة التخزين لعرض المساحة المتاحة والتنسيق ونقطة التركيب.
-- يتبدّل الزر بين **تركيب** و**إخراج** ويعرض التقدم فورًا. يشمل **إخراج الكل** أقسام التنسيقات الأخرى.
-- يمكنك تغيير أسماء الوحدات القابلة للكتابة في Finder مع الاحتفاظ بالمسافات. اختر لغتك من **الإعدادات** ثم **اللغة**.
+- عند توصيل القرص، قد تظهر عبارة **جارٍ الفحص** ثم **جارٍ التركيب…** في الشريط الجانبي.
+- إذا أخرجت وحدة التخزين وتركت الكابل موصولًا، فاضغط على **تركيب**. أصبح الوصول إلى ملفاتك أسرع بفضل تقليل عمليات الاستعلام المتكررة.
+- انتظر ظهور **قراءة وكتابة** باللون الأخضر ثم اضغط على **فتح** للعمل في Finder. يستمر التطبيق في فحص القرص قبل السماح بالكتابة. إذا ظهر تحذير، فاتبع التعليمات.
 
-![وحدة التخزين Projects في الواجهة العربية](https://raw.githubusercontent.com/wcwishson/NTFS-Access-for-macOS/v1.0.4/docs/images/window-ar.png)
+![وحدة التخزين Projects في الواجهة العربية](https://raw.githubusercontent.com/wcwishson/NTFS-Access-for-macOS/v1.0.5/docs/images/window-ar.png)
 
-- لم تعد التهيئة تنتظر فحصًا ثانيًا للقرص. يحذف المسح البيانات، ولا يتوفر تغيير حجم أقسام NTFS حتى الآن.
-- يمكن إيقاف التحقق الأسبوعي من التحديثات على GitHub. أنت تختار موعد التثبيت.
-- يبيّن الأمر `ntfsaccessctl dashboard --json` الإجراءات المتاحة للبرامج النصية والوكلاء.
-
-[البدء السريع وحل المشكلات](https://github.com/wcwishson/NTFS-Access-for-macOS/blob/v1.0.4/docs/lang/README.ar.md)
+[البدء السريع وحل المشكلات](https://github.com/wcwishson/NTFS-Access-for-macOS/blob/v1.0.5/docs/lang/README.ar.md)
 
 </div>
 
@@ -61,107 +54,91 @@ NTFS Access 1.0.4 gives you a new dashboard in six languages. Drives you eject i
 <details>
 <summary><b>中文</b></summary>
 
-NTFS Access 1.0.4 带来支持六种语言的新界面，修复了在访达推出后硬盘又自动挂载的问题，也解决了磁盘工具格式化 NTFS 时可能出现的超时。
+NTFS Access 1.0.5 让你在重新接入 NTFS 硬盘后更快地用访达打开文件。macOS 还在准备硬盘时，你就能在边栏看到它。
 
 ### 下载
 
-**[下载 `NTFSAccess-installer.pkg`](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/download/v1.0.4/NTFSAccess-installer.pkg)** · Apple 芯片 · macOS 13 或更高版本 · 需要 [macFUSE](https://macfuse.github.io/)
+**[下载 `NTFSAccess-installer.pkg`](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/download/v1.0.5/NTFSAccess-installer.pkg)** · Apple 芯片 · macOS 13 或更高版本 · 需要 [macFUSE](https://macfuse.github.io/)
 
-**从 1.0.3 或更早版本升级？** 等待拷贝完成，推出 NTFS 硬盘，再打开安装包。正常使用的 macFUSE 无需重装。检查**系统设置 > 隐私与安全性 > 完全磁盘访问权限**中的 NTFS Access，再接回硬盘。安装包未签名，未经 Apple 公证。
+**从 1.0.4 或更早版本升级？** 等待拷贝完成，推出 NTFS 硬盘，再打开安装包。正常使用的 macFUSE 无需重装。检查**系统设置 > 隐私与安全性 > 完全磁盘访问权限**中的 NTFS Access，再接回硬盘。安装包未签名，未经 Apple 公证。
 
-### 1.0.4 的新功能
+### 1.0.5 的新功能
 
-- 选中硬盘可查看设备支持的 SMART 健康信息和 USB 连接速度。选中宗卷可查看剩余空间、格式和挂载点。
-- **挂载**和**推出**共用一个按钮，点按后立即显示进度。**全部推出**也会推出其他格式的分区。
-- 可在访达中给可写宗卷改名，名称中的空格会保留。在**设置 > 语言**中选择六种语言之一。
+- **查看连接进度。** 接入硬盘后，边栏可能先显示**正在扫描**，识别出 NTFS 宗卷后再显示**正在挂载…**。
+- **更快地重新挂载。** 如果硬盘仍连着 Mac，点按**挂载**即可重新使用已推出的宗卷。新版减少了重复查询，缩短了等待时间。
+- **确认可以写入。** 看到绿色的**可读写**后，点按**打开**即可在访达中处理文件。应用仍会在允许写入前检查硬盘。如果出现警告，请按提示操作。
 
-![中文界面中的 Projects 宗卷](https://raw.githubusercontent.com/wcwishson/NTFS-Access-for-macOS/v1.0.4/docs/images/window-zh.png)
+![中文界面中的 Projects 宗卷](https://raw.githubusercontent.com/wcwishson/NTFS-Access-for-macOS/v1.0.5/docs/images/window-zh.png)
 
-- 磁盘工具格式化时不再等待第二次扫描。抹掉会清空所选目标。暂不支持缩小 NTFS 分区。
-- 默认每周检查 GitHub 更新，可在**设置**中关闭。由你决定何时下载安装。
-- 终端和智能体可用 `ntfsaccessctl dashboard --json` 查看可用操作。
-
-[快速上手与常见问题](https://github.com/wcwishson/NTFS-Access-for-macOS/blob/v1.0.4/docs/lang/README.zh.md)
+[快速上手与常见问题](https://github.com/wcwishson/NTFS-Access-for-macOS/blob/v1.0.5/docs/lang/README.zh.md)
 
 </details>
 
 <details>
 <summary><b>Français</b></summary>
 
-NTFS Access 1.0.4 propose une nouvelle fenêtre en six langues. Les volumes éjectés dans le Finder restent éjectés et le formatage NTFS dans Utilitaire de disque évite un délai d’attente excessif.
+Avec NTFS Access 1.0.5, vous retrouvez plus vite vos fichiers dans le Finder. Le disque externe apparaît dans la barre latérale pendant que macOS le prépare.
 
 ### Téléchargement
 
-**[Télécharger `NTFSAccess-installer.pkg`](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/download/v1.0.4/NTFSAccess-installer.pkg)** · Puce Apple · macOS 13 ou ultérieur · [macFUSE](https://macfuse.github.io/) requis
+**[Télécharger `NTFSAccess-installer.pkg`](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/download/v1.0.5/NTFSAccess-installer.pkg)** · Puce Apple · macOS 13 ou ultérieur · [macFUSE](https://macfuse.github.io/) requis
 
-**Vous venez de la version 1.0.3 ou d’une version antérieure ?** Attendez la fin des transferts, éjectez vos disques NTFS et ouvrez le paquet. Gardez macFUSE s’il fonctionne déjà. Vérifiez l’accès complet au disque pour NTFS Access avant de rebrancher le disque. Le paquet est sans signature ni notarisation Apple.
+**Vous venez de la version 1.0.4 ou d’une version antérieure ?** Attendez la fin des transferts, éjectez vos disques NTFS et ouvrez le paquet. Gardez macFUSE s’il fonctionne déjà. Vérifiez l’accès complet au disque pour NTFS Access avant de rebrancher le disque. Le paquet est sans signature ni notarisation Apple.
 
-### Nouveautés de la version 1.0.4
+### Nouveautés de la version 1.0.5
 
-- Sélectionnez le disque pour consulter l’état SMART et la connexion USB si disponibles. Cliquez sur un volume pour voir son espace libre, son format et son point de montage.
-- **Monter** et **Éjecter** partagent un bouton avec indicateur de progression. **Tout éjecter** inclut les partitions d’autres formats.
-- Renommez les volumes accessibles en écriture dans le Finder. Les espaces sont conservés. Choisissez votre langue dans **Réglages > Langue**.
+- Quand vous branchez le disque, la barre latérale peut afficher **Analyse en cours** puis **Montage…**.
+- Si vous avez éjecté un volume sans débrancher le câble, cliquez sur **Monter**. L’app évite les recherches en double pour raccourcir le délai de connexion.
+- Quand **Lecture et écriture** apparaît en vert, cliquez sur **Ouvrir** pour accéder au volume dans le Finder. L’app vérifie toujours le disque avant d’autoriser l’écriture. En cas d’avertissement, suivez les instructions affichées.
 
-![Le volume Projects dans la fenêtre en français](https://raw.githubusercontent.com/wcwishson/NTFS-Access-for-macOS/v1.0.4/docs/images/window-fr.png)
+![Le volume Projects dans la fenêtre en français](https://raw.githubusercontent.com/wcwishson/NTFS-Access-for-macOS/v1.0.5/docs/images/window-fr.png)
 
-- Le formatage évite une seconde analyse du disque. L’effacement supprime les données. Le redimensionnement NTFS reste indisponible.
-- La recherche hebdomadaire sur GitHub est facultative. Vous choisissez quand installer une mise à jour.
-- Pour les scripts et les agents, `ntfsaccessctl dashboard --json` indique les actions possibles.
-
-[Premiers pas et dépannage](https://github.com/wcwishson/NTFS-Access-for-macOS/blob/v1.0.4/docs/lang/README.fr.md)
+[Premiers pas et dépannage](https://github.com/wcwishson/NTFS-Access-for-macOS/blob/v1.0.5/docs/lang/README.fr.md)
 
 </details>
 
 <details>
 <summary><b>Русский</b></summary>
 
-В NTFS Access 1.0.4 появилось новое окно на шести языках. Диски, извлечённые в Finder, больше не подключаются сами. Исправлена ошибка превышения времени ожидания при форматировании в Дисковой утилите.
+В NTFS Access 1.0.5 файлы на внешнем диске быстрее становятся доступны в Finder. Диск появляется в боковой панели, пока macOS готовит его к работе.
 
 ### Скачать
 
-**[Скачать `NTFSAccess-installer.pkg`](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/download/v1.0.4/NTFSAccess-installer.pkg)** · Чип Apple · macOS 13 или новее · Требуется [macFUSE](https://macfuse.github.io/)
+**[Скачать `NTFSAccess-installer.pkg`](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/download/v1.0.5/NTFSAccess-installer.pkg)** · Чип Apple · macOS 13 или новее · Требуется [macFUSE](https://macfuse.github.io/)
 
-**Обновляетесь с версии 1.0.3 или более ранней?** Завершите копирование, извлеките диски NTFS и откройте установщик. Работающий macFUSE переустанавливать не нужно. Проверьте полный доступ к диску для NTFS Access и подключите диск снова. Установщик без подписи и нотариального заверения Apple.
+**Обновляетесь с версии 1.0.4 или более ранней?** Завершите копирование, извлеките диски NTFS и откройте установщик. Работающий macFUSE переустанавливать не нужно. Проверьте полный доступ к диску для NTFS Access и подключите диск снова. Установщик без подписи и нотариального заверения Apple.
 
-### Что нового в версии 1.0.4
+### Что нового в версии 1.0.5
 
-- Выберите диск для просмотра доступных данных SMART и параметров USB. Выберите том, чтобы увидеть свободное место, формат и точку подключения.
-- Одна кнопка с индикатором хода операции переключается между **Подключить** и **Извлечь**. **Извлечь все** охватывает и разделы других форматов.
-- При переименовании доступного для записи тома в Finder сохраняются пробелы в имени. Выберите язык в меню **Настройки > Язык**.
+- При подключении диска в боковой панели могут появиться надписи **Поиск дисков** и **Подключение…**.
+- Если вы извлекли том, но оставили кабель подключённым, нажмите **Подключить**. Приложение делает меньше повторных запросов, поэтому том становится доступен быстрее.
+- Когда появится зелёная метка **Чтение и запись**, нажмите **Открыть** для перехода в Finder. Приложение по-прежнему проверяет диск перед тем, как разрешить запись. Если появится предупреждение, следуйте инструкциям на экране.
 
-![Том Projects в новом окне на русском языке](https://raw.githubusercontent.com/wcwishson/NTFS-Access-for-macOS/v1.0.4/docs/images/window-ru.png)
+![Том Projects в окне на русском языке](https://raw.githubusercontent.com/wcwishson/NTFS-Access-for-macOS/v1.0.5/docs/images/window-ru.png)
 
-- При форматировании больше не нужно ждать повторного поиска диска. Стирание удаляет данные. Изменять размер разделов NTFS пока нельзя.
-- Еженедельную проверку обновлений на GitHub можно отключить. Время установки выбираете вы.
-- Команда `ntfsaccessctl dashboard --json` показывает доступные действия для сценариев и агентов.
-
-[Начало работы и решение проблем](https://github.com/wcwishson/NTFS-Access-for-macOS/blob/v1.0.4/docs/lang/README.ru.md)
+[Начало работы и решение проблем](https://github.com/wcwishson/NTFS-Access-for-macOS/blob/v1.0.5/docs/lang/README.ru.md)
 
 </details>
 
 <details>
 <summary><b>Español</b></summary>
 
-NTFS Access 1.0.4 estrena una ventana en seis idiomas. Los discos expulsados desde el Finder permanecen expulsados y se ha corregido un error de tiempo de espera al formatear en Utilidad de Discos.
+Con NTFS Access 1.0.5 puedes volver a trabajar antes con tus archivos en el Finder. El disco externo aparece en la barra lateral mientras macOS lo prepara.
 
 ### Descarga
 
-**[Descargar `NTFSAccess-installer.pkg`](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/download/v1.0.4/NTFSAccess-installer.pkg)** · Chip de Apple · macOS 13 o posterior · Requiere [macFUSE](https://macfuse.github.io/)
+**[Descargar `NTFSAccess-installer.pkg`](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/download/v1.0.5/NTFSAccess-installer.pkg)** · Chip de Apple · macOS 13 o posterior · Requiere [macFUSE](https://macfuse.github.io/)
 
-**¿Vienes de la versión 1.0.3 o de una anterior?** Espera a que terminen las copias, expulsa tus discos NTFS y abre el instalador. Conserva macFUSE si funciona. Comprueba el acceso total al disco de NTFS Access antes de reconectar el disco. El instalador carece de firma y de notarización de Apple.
+**¿Vienes de la versión 1.0.4 o de una anterior?** Espera a que terminen las copias, expulsa tus discos NTFS y abre el instalador. Conserva macFUSE si funciona. Comprueba el acceso total al disco de NTFS Access antes de reconectar el disco. El instalador carece de firma y de notarización de Apple.
 
-### Novedades de la versión 1.0.4
+### Novedades de la versión 1.0.5
 
-- Selecciona un disco para consultar su estado SMART y su conexión USB cuando estén disponibles. Selecciona un volumen para ver el espacio libre, el formato y el punto de montaje.
-- **Montar** y **Expulsar** comparten un botón con indicador de progreso. **Expulsar todo** incluye las particiones de otros formatos.
-- Cambia el nombre de los volúmenes con permiso de escritura en el Finder sin perder los espacios. Elige tu idioma en **Ajustes > Idioma**.
+- Al conectar el disco, es posible que veas **Explorando** y después **Montando…** en la barra lateral.
+- Si expulsaste un volumen y el cable sigue conectado, pulsa **Montar**. La app evita consultas repetidas para que el volumen esté disponible antes.
+- Cuando veas **Lectura y escritura** en verde, pulsa **Abrir** para ir al Finder. La app sigue comprobando el disco antes de permitir la escritura. Si aparece un aviso, sigue las instrucciones.
 
-![El volumen Projects en la nueva ventana en español](https://raw.githubusercontent.com/wcwishson/NTFS-Access-for-macOS/v1.0.4/docs/images/window-es.png)
+![El volumen Projects en la nueva ventana en español](https://raw.githubusercontent.com/wcwishson/NTFS-Access-for-macOS/v1.0.5/docs/images/window-es.png)
 
-- El formateo evita una segunda búsqueda de discos. Borrar elimina los datos. Todavía no se puede cambiar el tamaño de una partición NTFS.
-- La consulta semanal a GitHub se puede desactivar. Tú decides cuándo instalar cada actualización.
-- Los scripts y agentes pueden usar `ntfsaccessctl dashboard --json` para consultar las acciones disponibles.
-
-[Primeros pasos y solución de problemas](https://github.com/wcwishson/NTFS-Access-for-macOS/blob/v1.0.4/docs/lang/README.es.md)
+[Primeros pasos y solución de problemas](https://github.com/wcwishson/NTFS-Access-for-macOS/blob/v1.0.5/docs/lang/README.es.md)
 
 </details>

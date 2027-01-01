@@ -6,7 +6,7 @@ package struct ReleaseCheck: Equatable, Sendable, Codable {
     package static let releases = repository.appendingPathComponent("releases/latest")
     static let endpoint = URL(string: "https://api.github.com/repos/wcwishson/NTFS-Access-for-macOS/releases/latest")!
     package static var current: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.4"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.5"
     }
 
     package let installed: String

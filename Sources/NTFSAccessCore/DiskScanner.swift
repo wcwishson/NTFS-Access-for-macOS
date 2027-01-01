@@ -253,7 +253,7 @@ public final class DiskScanner: DiskScanning {
         mountedObservation(at: mountPoint).source
     }
 
-    private static func defaultMountedState(_ mountPoint: String, deviceIdentifier: String) -> MountedState? {
+    static func defaultMountedState(_ mountPoint: String, deviceIdentifier: String) -> MountedState? {
         var statBuffer = statfs()
         guard statfs(mountPoint, &statBuffer) == 0,
               let fingerprint = try? MountedFilesystemFingerprint(stat: statBuffer),
@@ -476,7 +476,7 @@ public final class DiskScanner: DiskScanning {
             }
             let volume = baseVolume.mergingPhysicalDriveMetadata(
                 parentWholeDisk: baseVolume.parentWholeDisk,
-                parentWholeDiskName: cachedWholeDiskName(baseVolume.parentWholeDisk),
+                parentWholeDiskName: baseVolume.parentWholeDiskName ?? cachedWholeDiskName(baseVolume.parentWholeDisk),
                 fallbackIsInternal: externalOnly && inventory.authoritativeExternalScope ? false : nil
             )
             if externalOnly && !volume.isExternal {
@@ -606,9 +606,17 @@ public final class DiskScanner: DiskScanning {
         )
     }
 
+    // A label is presentation data. The registered mount check only needs
+    // fresh identity and mount state if durable identifiers are available.
+    func attachmentInfo(for deviceIdentifier: String) throws -> DiskVolume {
+        try info(for: deviceIdentifier, physicalDriveIdentityResolver: physicalDriveIdentityResolver,
+                 identityOnly: true)
+    }
+
     private func info(
         for deviceIdentifier: String,
-        physicalDriveIdentityResolver identityResolver: (String, [String: Any]) -> String?
+        physicalDriveIdentityResolver identityResolver: (String, [String: Any]) -> String?,
+        identityOnly: Bool = false
     ) throws -> DiskVolume {
         let normalized = normalizeDeviceIdentifier(deviceIdentifier)
         guard normalized.range(
@@ -637,6 +645,7 @@ public final class DiskScanner: DiskScanning {
             fallbackIdentifier: normalized,
             physicalDriveIdentityResolver: identityResolver
         )
+        if identityOnly && parsedVolume.hasDurableIdentity { return parsedVolume }
         let labelResolution = resolvingNTFSLabelIfNeeded(
             parsedVolume,
             diskutilProvidedVolumeName: stringValue(plist, key: "VolumeName") != nil
@@ -1462,6 +1471,11 @@ public final class DiskScanner: DiskScanning {
     }
 
     private static func defaultDiskutilPlist(arguments: [String], description: String, timeout: TimeInterval) throws -> [String: Any] {
+        if arguments.count == 3, arguments[0] == "info", arguments[1] == "-plist",
+           arguments[2].hasPrefix("/dev/"),
+           let snapshot = try NativeMountMetadata.read(String(arguments[2].dropFirst(5))) {
+            return snapshot.attributes
+        }
         var lastError: Error?
         for attempt in 1...3 {
             do {

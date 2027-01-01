@@ -178,7 +178,40 @@ final class DriveDashboard: ObservableObject {
     var applyAppearance: ((NSAppearance?) -> Void)?
     private let defaults: UserDefaults
     var words: DashboardStrings { DashboardStrings(language) }
-    var groups: [DriveGroup] { DriveGroup.group(snapshot.rows) }
+    @Published private(set) var arrivals: [DriveArrival] = []
+    private var arrivalRefresh: Task<Void, Never>?
+    var groups: [DriveGroup] {
+        DriveGroup.group(snapshot.rows.filter { row in
+            !arrivals.contains(where: { $0.device == row.deviceIdentifier })
+        })
+    }
+
+    func receiveArrival(_ arrival: DriveArrival) {
+        if let index = arrivals.firstIndex(where: { $0.id == arrival.id }) {
+            if arrival.confirmedNTFS { arrivals[index].confirmedNTFS = true }
+        } else {
+            arrivals.removeAll { $0.device == arrival.device }
+            arrivals.append(arrival)
+            Log.info("Dashboard detected a new external partition")
+        }
+        guard arrivalRefresh == nil else { return }
+        // Query only the in-memory dashboard while connecting. Do not run
+        // inventory scans, storage reads, or drive health queries here.
+        arrivalRefresh = Task { [weak self] in
+            defer { self?.arrivalRefresh = nil }
+            while let self, !self.arrivals.isEmpty {
+                self.arrivals.removeAll { Date().timeIntervalSince($0.began) >= 45 }
+                self.actions.refresh()
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+    }
+
+    func removeArrival(_ id: UInt64) {
+        guard arrivals.contains(where: { $0.id == id }) else { return }
+        arrivals.removeAll { $0.id == id }
+        actions.refresh()
+    }
     var selection: DriveGroup? { groups.first { $0.id == selectedDisk } ?? groups.first }
 
     init(viewModel: VolumeStatusViewModel, launchPreferences: AppLaunchPreferences, defaults: UserDefaults = .standard) {
@@ -329,8 +362,15 @@ final class DriveDashboard: ObservableObject {
     private func update(_ next: DashboardSnapshot) {
         let previous = Set(Self.identities(snapshot.rows))
         let changed = previous != Set(Self.identities(next.rows))
+        let pending = arrivals.count
+        if !next.isLoading, let checked = next.updatedAt, !arrivals.isEmpty {
+            arrivals.removeAll { arrival in
+                checked > arrival.began && next.rows.contains { $0.deviceIdentifier == arrival.device }
+            }
+            if arrivals.count != pending { Log.info("Dashboard received verified partition status") }
+        }
         snapshot = next
-        guard changed else { return }
+        guard changed || pending != arrivals.count else { return }
         if !next.rows.contains(where: { $0.driveSortKey == selectedDisk }) {
             sidebarSelection = groups.first.map { DashboardSelection(disk: $0.id, volume: nil) }
         } else if let selectedVolume, !next.rows.contains(where: { $0.id == selectedVolume && $0.driveSortKey == selectedDisk }) {
