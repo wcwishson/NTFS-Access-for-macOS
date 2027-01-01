@@ -27,8 +27,9 @@
     <string>Library/NTFSAccess/PrivilegedRuntime</string>
     <key>BundleIsRelocatable</key>
     <false/>
+    <!-- The preinstall script validates either the legacy or new runtime ID. -->
     <key>BundleHasStrictIdentifier</key>
-    <true/>
+    <false/>
     <key>BundleIsVersionChecked</key>
     <false/>
     <key>BundleOverwriteAction</key>

@@ -14,14 +14,19 @@ struct DriveResult: Encodable {
     let token: String?
     let actions: [String]
     let volumes: [VolumeResult]
+    let partitions: [DriveLayout.Partition]?
 
     init(disk: String, rows: [VolumeStateDTO]) {
         self.disk = disk
         let group = try? DriveCommands(disk: disk, rows: rows)
         token = group?.token
         var available = [String]()
-        if let group, group.mountable.count >= 2 { available.append("mount-all") }
-        if group?.canEject == true { available.append("eject-all") }
+        let layout = group?.layout()
+        partitions = layout?.partitions
+        if let layout, let group, !group.mountable.isEmpty || !layout.nativeCandidates.isEmpty {
+            available.append("mount-all")
+        }
+        if group != nil { available.append("eject-all") }
         actions = available
         volumes = rows.map(VolumeResult.init)
     }
@@ -44,9 +49,11 @@ struct VolumeResult: Encodable {
 struct Failure: LocalizedError, Encodable {
     let code: String
     let message: String
+    let mountResult: DriveMountResult?
     var errorDescription: String? { message }
 
-    init(code: String, message: String) {
+    init(code: String, message: String, mountResult: DriveMountResult? = nil) {
+        self.mountResult = mountResult
         self.code = code
         self.message = message
     }
@@ -56,6 +63,8 @@ struct Failure: LocalizedError, Encodable {
             self = failure
         } else if case XPCClientError.timeout = error {
             self.init(code: "timeout", message: "The service may still be working. Check dashboard before retrying.")
+        } else if let update = error as? UpdateError {
+            self.init(code: "update_" + String(describing: update), message: update.rawValue)
         } else if error is URLError {
             self.init(code: "update_check_failed", message: "Could not check for a stable release. Try again later.")
         } else {
@@ -130,7 +139,7 @@ struct CommandHelp: Encodable {
                     "doctor", "tail-log", "list-filesystems", "notifications status", "durability status"]
     let administrator = ["mount", "eject", "eject-volume", "fix", "repair-volume", "mount-all", "eject-all",
                          "scan-now", "retry-mounts", "notifications on|off", "durability MODE"]
-    let signedInUser = ["settings", "settings set", "report --copy", "quit", "check-update"]
+    let signedInUser = ["settings", "settings set", "report --copy", "quit", "check-update", "download-update", "update-status", "install-update --version X.Y.Z"]
     let opensWindow = ["open", "show", "disk-utility", "privacy-settings", "github", "like", "star", "releases"]
     let previewOnly = ["partition-ntfs --dry-run"]
     let languages = DashboardPreferences.languages

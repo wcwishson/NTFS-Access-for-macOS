@@ -328,6 +328,20 @@ snapshot_process_ids() {
   done <<< "$output"
 }
 
+# Only for stopping/restarting the signed-in user's dashboard. Never use
+# this predicate to authenticate or locate a privileged executable.
+is_dashboard_process() {
+  local pid="$1" actual="$2" factory="$3" uid="" home=""
+  [ "$actual" = "$factory" ] && return 0
+  local suffix="/Library/Application Support/com.ntfsaccess.menu/Dashboard/NTFS Access.app/Contents/MacOS/NTFSMenuApp"
+  [[ "$actual" == *"$suffix" ]] || return 1
+  uid="$(/bin/ps -p "$pid" -o uid=)" || return 1
+  uid="${uid//[[:space:]]/}"
+  [[ "$uid" =~ ^[1-9][0-9]*$ ]] || return 1
+  home="$(/usr/bin/perl -T -e 'my @u = getpwuid(shift); print $u[7] if @u' "$uid")" || return 1
+  [[ "$home" == /* && "$actual" = "$home$suffix" ]]
+}
+
 inspect_process() {
   local pid="$1"
   local start_before=""
@@ -423,7 +437,7 @@ stop_existing_menu_app() {
         [ "$status" -eq 2 ] && continue
         return "$status"
       }
-      [ "$PROCESS_COMM" = "$menu_binary" ] || continue
+      is_dashboard_process "$pid" "$PROCESS_COMM" "$menu_binary" || continue
       menu_pids+=("$pid")
     done
   fi
@@ -435,7 +449,7 @@ stop_existing_menu_app() {
         [ "$status" -eq 2 ] && continue
         return "$status"
       fi
-      [ "$PROCESS_COMM" = "$menu_binary" ] \
+      is_dashboard_process "$pid" "$PROCESS_COMM" "$menu_binary" \
         && verified_processes+=("$pid"$'\t'"$PROCESS_START_ID")
     done
   fi
@@ -455,7 +469,7 @@ stop_existing_menu_app() {
       if inspect_process "$pid"; then
         executable="$PROCESS_COMM"
         [ "$PROCESS_START_ID" = "$expected_start" ] \
-          && [ "$executable" = "$menu_binary" ] && live=1
+          && is_dashboard_process "$pid" "$executable" "$menu_binary" && live=1
       else
         status=$?
         [ "$status" -eq 2 ] || return "$status"
@@ -480,7 +494,7 @@ stop_existing_menu_app() {
       return "$status"
     fi
     [ "$PROCESS_START_ID" != "$expected_start" ] \
-      || [ "$executable" != "$menu_binary" ] || {
+      || ! is_dashboard_process "$pid" "$executable" "$menu_binary" || {
       echo "Error: NTFS Access menu process survived bounded termination." >&2
       return 1
     }

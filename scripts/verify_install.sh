@@ -7,6 +7,7 @@ export PATH
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PACKAGE_PATH="$ROOT_DIR/dist/NTFSAccess-installer.pkg"
 COMPONENT_PACKAGE_PATH="$ROOT_DIR/dist/ntfsaccess-component.pkg"
+EDITION=Full
 DO_INSTALL=0
 DO_STAGED_INSTALL=0
 DO_HOST_READINESS=0
@@ -74,7 +75,7 @@ LEGACY_LIVE_TEST_SCRIPT_NAMES=(
 
 usage() {
   cat <<'EOF'
-usage: ./scripts/verify_install.sh [--host-readiness] [--staged-install] [--install] [--allow-limited-install] [--uninstall-after] [--keep-staged-volume]
+usage: ./scripts/verify_install.sh [--light] [--host-readiness] [--staged-install] [--install] [--allow-limited-install] [--uninstall-after] [--keep-staged-volume]
 
 Default mode performs dry-run package verification only.
 Use --host-readiness to report whether the current machine can perform live host verification.
@@ -146,6 +147,11 @@ cleanup_workspace_bundle_conflicts() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --light)
+      EDITION=Light
+      PACKAGE_PATH="$ROOT_DIR/dist/NTFSAccess-Light-installer.pkg"
+      COMPONENT_PACKAGE_PATH="$ROOT_DIR/dist/ntfsaccess-light-component.pkg"
+      ;;
     --host-readiness)
       DO_HOST_READINESS=1
       ;;
@@ -237,6 +243,27 @@ require_removed_path() {
   fi
 }
 
+verify_upgrade_bundles() {
+  # A clean payload verifies even if PackageKit would merge the old tools
+  # into the new dashboard. Each upgrade ID must identify exactly one tree.
+  local info="$1" id path
+  for id in com.ntfsaccess.mountd com.ntfsaccess.menu; do
+    if [[ "$id" == com.ntfsaccess.mountd ]]; then
+      path="./Library/NTFSAccess/PrivilegedRuntime"
+    elif [[ "$EDITION" == Full ]]; then
+      path="./Applications/NTFS Access.app"
+    else
+      continue
+    fi
+    [[ "$(/usr/bin/xmllint --xpath "count(/pkg-info/bundle[@id='$id']) = 1 and
+      count(/pkg-info/bundle[@id='$id' and @path='$path']) = 1 and
+      count(/pkg-info/upgrade-bundle/bundle[@id='$id']) = 1" "$info")" == true ]] || {
+      echo "Missing or ambiguous upgrade bundle: $path" >&2
+      return 1
+    }
+  done
+}
+
 verify_expanded_payload() {
   local expanded_parent
   local expanded_dir
@@ -248,7 +275,7 @@ verify_expanded_payload() {
     rm -rf "$expanded_parent"
     exit 1
   fi
-  if ! verify_installed_generation_aware_lowlevel_toolchain "$expanded_dir/Payload"; then
+  if ! verify_upgrade_bundles "$expanded_dir/PackageInfo" || ! verify_privileged_runtime_identity "$expanded_dir/Payload" || ! verify_installed_generation_aware_lowlevel_toolchain "$expanded_dir/Payload"; then
     rm -rf "$expanded_parent"
     exit 1
   fi
@@ -274,7 +301,13 @@ verify_installed_paths() {
   require_installed_path "$target_root" "/Library/Filesystems/ntfsaccess.fs/Contents/Resources/mount_ntfsaccess"
   require_installed_path "$target_root" "/Library/Filesystems/ntfsaccess.fs/Contents/Resources/newfs_ntfsaccess"
   require_installed_path "$target_root" "/Library/Application Support/NTFSAccess/uninstall.sh"
-  require_installed_path "$target_root" "/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp"
+  if [[ "$EDITION" == Full ]]; then
+    require_installed_path "$target_root" "/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp"
+    require_installed_path "$target_root" "/Library/LaunchAgents/com.ntfsaccess.menu.plist"
+  else
+    require_removed_path "$target_root" "/Applications/NTFS Access.app"
+    require_removed_path "$target_root" "/Library/LaunchAgents/com.ntfsaccess.menu.plist"
+  fi
   require_installed_path "$target_root" "/Library/NTFSAccess/PrivilegedRuntime/Contents/MacOS/NTFSMenuApp"
   require_installed_path "$target_root" "/Library/NTFSAccess/toolchain/bin/ntfs-3g"
   require_installed_path "$target_root" "/Library/NTFSAccess/toolchain/bin/ntfs-3g.probe"
@@ -287,8 +320,8 @@ verify_installed_paths() {
   require_installed_path "$target_root" "/Library/NTFSAccess/toolchain/.ntfsaccess-managed-toolchain"
   require_installed_path "$target_root" "/usr/local/bin/ntfsaccessctl"
   require_installed_path "$target_root" "/usr/local/bin/newfs_ntfsaccess"
-  require_installed_path "$target_root" "/Applications/NTFS Access.app/Contents/MacOS/ntfsaccessctl"
-  require_installed_path "$target_root" "/Applications/NTFS Access.app/Contents/MacOS/newfs_ntfsaccess"
+  require_installed_path "$target_root" "/Library/NTFSAccess/PrivilegedRuntime/Contents/MacOS/ntfsaccessctl"
+  require_installed_path "$target_root" "/Library/NTFSAccess/PrivilegedRuntime/Contents/MacOS/newfs_ntfsaccess"
   verify_installed_generation_aware_lowlevel_toolchain "$target_root"
 }
 
@@ -377,17 +410,31 @@ verify_privileged_runtime_identity() {
   local runtime_path
   app_path="$(join_target_path "$target_root" "/Applications/NTFS Access.app")"
   runtime_path="$(join_target_path "$target_root" "/Library/NTFSAccess/PrivilegedRuntime")"
-  /usr/bin/codesign --verify --deep --strict "$app_path"
-  /usr/bin/codesign --verify --deep --strict "$runtime_path"
-  if ! /usr/bin/cmp -s \
-    "$app_path/Contents/MacOS/NTFSMenuApp" \
-    "$runtime_path/Contents/MacOS/NTFSMenuApp"; then
-    echo "Protected runtime does not match the visible NTFS Access app executable." >&2
-    exit 1
+  /usr/bin/codesign --verify --deep --strict "$runtime_path" || return 1
+  local plist="$runtime_path/Contents/Info.plist"
+  [[ "$(/usr/bin/plutil -extract NTFSAccessEdition raw -o - "$plist")" == "$EDITION" ]] || return 1
+  local tool
+  for tool in ntfsaccessctl newfs_ntfsaccess; do
+    /usr/bin/cmp -s "$runtime_path/Contents/MacOS/$tool" "$(join_target_path "$target_root" "/usr/local/bin/$tool")" || return 1
+  done
+  if [[ "$EDITION" == Light ]]; then
+    [[ ! -e "$app_path" && ! -e "$(join_target_path "$target_root" "/Library/LaunchAgents/com.ntfsaccess.menu.plist")" ]] || return 1
+    ! /usr/bin/plutil -extract NTFSAccessDashboardHash raw -o - "$plist" >/dev/null 2>&1
+    return
+  fi
+  /usr/bin/codesign --verify --deep --strict "$app_path" || return 1
+  local actual expected
+  actual="$(/usr/bin/codesign -dvvv "$app_path" 2>&1 | /usr/bin/awk -F= '$1=="CDHash" {print $2}' | /usr/bin/xxd -r -p | /usr/bin/base64)"
+  expected="$(/usr/bin/plutil -extract NTFSAccessDashboardHash raw -o - "$plist")"
+  [[ -n "$expected" && "$expected" == "$actual" ]] || return 1
+  [[ "$(/usr/bin/plutil -extract NTFSAccessEngineID raw -o - "$plist")" == "$(/usr/bin/plutil -extract NTFSAccessEngineID raw -o - "$app_path/Contents/Info.plist")" ]] || return 1
+  if /usr/bin/cmp -s "$app_path/Contents/MacOS/NTFSMenuApp" "$runtime_path/Contents/MacOS/NTFSMenuApp"; then
+    echo "Dashboard and engine must be separate binaries." >&2
+    return 1
   fi
   if binary_contains_literal "$app_path/Contents/MacOS/NTFSMenuApp" '/Users/'; then
     echo "Packaged NTFSMenuApp contains a local user build path." >&2
-    exit 1
+    return 1
   fi
 }
 
@@ -706,10 +753,19 @@ require_payload_entry "$payload" "./Library/Filesystems/ntfsaccess.fs/Contents/R
 require_payload_excluded "$payload" "/Library/Application Support/NTFSAccess/live_job_runner.sh"
 require_payload_excluded "$payload" "/Library/Application Support/NTFSAccess/live-tests/"
 require_payload_excluded "$payload" "/Library/LaunchDaemons/com.ntfsaccess.livejob.plist"
-require_payload_entry "$payload" "./Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp"
+if [[ "$EDITION" == Full ]]; then
+  require_payload_entry "$payload" "./Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp"
+  require_payload_entry "$payload" "./Library/LaunchAgents/com.ntfsaccess.menu.plist"
+  require_payload_excluded "$payload" "./Applications/NTFS Access.app/Contents/MacOS/ntfsaccessctl"
+  require_payload_excluded "$payload" "./Applications/NTFS Access.app/Contents/MacOS/newfs_ntfsaccess"
+  require_payload_excluded "$payload" "./Applications/NTFS Access.app/Contents/Library/NTFSAccess/"
+else
+  require_payload_excluded "$payload" "./Applications/"
+  require_payload_excluded "$payload" "./Library/LaunchAgents/"
+fi
 require_payload_entry "$payload" "./Library/NTFSAccess/PrivilegedRuntime/Contents/MacOS/NTFSMenuApp"
-require_payload_entry "$payload" "./Applications/NTFS Access.app/Contents/MacOS/ntfsaccessctl"
-require_payload_entry "$payload" "./Applications/NTFS Access.app/Contents/MacOS/newfs_ntfsaccess"
+require_payload_entry "$payload" "./Library/NTFSAccess/PrivilegedRuntime/Contents/MacOS/ntfsaccessctl"
+require_payload_entry "$payload" "./Library/NTFSAccess/PrivilegedRuntime/Contents/MacOS/newfs_ntfsaccess"
 require_payload_entry "$payload" "./Library/NTFSAccess/toolchain/bin/ntfs-3g"
 require_payload_entry "$payload" "./Library/NTFSAccess/toolchain/bin/ntfs-3g.probe"
 require_payload_entry "$payload" "./Library/NTFSAccess/toolchain/bin/ntfsfix"

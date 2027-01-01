@@ -18,15 +18,19 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertFalse(associatedBundleIdentifiers.contains("com.ntfsaccess.mountd"))
     }
 
-    func testMenuAppCanRunMountDaemonMode() throws {
-        let source = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/NTFSMenuApp/main.swift"), encoding: .utf8)
+    func testOnlyEngineCanRunMountDaemonMode() throws {
+        let menu = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/NTFSMenuApp/main.swift"), encoding: .utf8)
+        XCTAssertFalse(menu.contains("NTFSMountDaemonCore"))
+        let source = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/mountd/main.swift"), encoding: .utf8)
 
-        XCTAssertTrue(source.contains("CommandLine.arguments.contains(\"--mountd\")"))
+        XCTAssertTrue(source.contains("arguments[1] == \"--mountd\""))
         XCTAssertTrue(source.contains("MountDaemonProcess.run()"))
     }
 
-    func testMenuAppCanRunFilesystemMountHelperMode() throws {
-        let source = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/NTFSMenuApp/main.swift"), encoding: .utf8)
+    func testOnlyEngineCanRunFilesystemMountHelperMode() throws {
+        let menu = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/NTFSMenuApp/main.swift"), encoding: .utf8)
+        XCTAssertFalse(menu.contains("NTFSMountDaemonCore"))
+        let source = try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/mountd/main.swift"), encoding: .utf8)
         let package = try String(contentsOf: repositoryRoot().appendingPathComponent("Package.swift"), encoding: .utf8)
 
         XCTAssertTrue(source.contains("\"--mount-helper\""))
@@ -145,10 +149,10 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertFalse(script.contains(".build/release/mountd\" \"$HELPER"))
     }
 
-    func testPackageAppScriptBundlesRuntimeNTFSToolchainInsideApp() throws {
+    func testPackageScriptStagesToolchainSeparately() throws {
         let script = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_app.sh"), encoding: .utf8)
 
-        XCTAssertTrue(script.contains("Library/NTFSAccess/toolchain"))
+        XCTAssertTrue(script.contains("dist/toolchain"))
         XCTAssertTrue(script.contains("copy_toolchain_binary"))
         XCTAssertTrue(script.contains("ntfs-3g.probe"))
         XCTAssertTrue(script.contains("libntfs-3g.89.dylib"))
@@ -164,14 +168,13 @@ final class PackagingMetadataTests: XCTestCase {
         )
     }
 
-    func testPackageAppScriptBundlesUserFacingControlToolsInsideApp() throws {
+    func testPackageAppScriptBundlesToolsOnlyInsideProtectedRuntime() throws {
         let script = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_app.sh"), encoding: .utf8)
 
-        XCTAssertTrue(script.contains("\"$ROOT_DIR/.build/release/ntfsaccessctl\" \"$MACOS_DIR/ntfsaccessctl\""))
-        XCTAssertTrue(script.contains("\"$ROOT_DIR/.build/release/newfs_ntfsaccess\" \"$MACOS_DIR/newfs_ntfsaccess\""))
-        XCTAssertTrue(script.contains("chmod 755 \"$MACOS_DIR/ntfsaccessctl\" \"$MACOS_DIR/newfs_ntfsaccess\""))
-        XCTAssertTrue(script.contains("codesign_hardened_file \"$MACOS_DIR/ntfsaccessctl\""))
-        XCTAssertTrue(script.contains("codesign_hardened_file \"$MACOS_DIR/newfs_ntfsaccess\""))
+        XCTAssertTrue(script.contains("for binary in mountd ntfsaccessctl newfs_ntfsaccess"))
+        XCTAssertTrue(script.contains("NTFSAccessDashboardHash"))
+        XCTAssertFalse(script.contains("$MACOS_DIR/ntfsaccessctl"))
+        XCTAssertFalse(script.contains("$MACOS_DIR/newfs_ntfsaccess"))
     }
 
     func testPackageAppScriptPrefersStableLocalSigningIdentityWhenAvailable() throws {
@@ -200,8 +203,8 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(script.contains("codesign_file \"$TOOLCHAIN_BIN_DIR/$binary\""))
         XCTAssertTrue(script.contains("codesign_file \"$TOOLCHAIN_SBIN_DIR/$binary\""))
         XCTAssertFalse(script.contains("/usr/bin/codesign --force --sign - \"$HELPER_APP_DIR\""))
-        XCTAssertTrue(script.contains("codesign_hardened_file \"$MACOS_DIR/ntfsaccessctl\""))
-        XCTAssertTrue(script.contains("codesign_hardened_file \"$MACOS_DIR/newfs_ntfsaccess\""))
+        XCTAssertTrue(script.contains("codesign_hardened_file \"$RUNTIME/Contents/MacOS/ntfsaccessctl\""))
+        XCTAssertTrue(script.contains("codesign_hardened_file \"$RUNTIME/Contents/MacOS/newfs_ntfsaccess\""))
         XCTAssertTrue(script.contains("codesign_hardened_file \"$APP_DIR\""))
         XCTAssertTrue(script.contains("/usr/bin/codesign --verify --deep --strict \"$APP_DIR\""))
     }
@@ -210,7 +213,7 @@ final class PackagingMetadataTests: XCTestCase {
         let script = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_pkg.sh"), encoding: .utf8)
 
         XCTAssertTrue(script.contains("/usr/bin/ditto --noextattr --noqtn \"$DIST_DIR/NTFS Access.app\" \"$PKGROOT/Applications/NTFS Access.app\""))
-        XCTAssertTrue(script.contains("/usr/bin/ditto --noextattr --noqtn \"$DIST_DIR/NTFS Access.app\" \"$PKGROOT/Library/NTFSAccess/PrivilegedRuntime\""))
+        XCTAssertTrue(script.contains("/usr/bin/ditto --noextattr --noqtn \"$DIST_DIR/PrivilegedRuntime\" \"$PKGROOT/Library/NTFSAccess/PrivilegedRuntime\""))
         XCTAssertFalse(script.contains("\"$DIST_DIR/NTFS Access.app/Contents/MacOS/NTFSMenuApp\" \"$PKGROOT/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp\""))
     }
 
@@ -222,7 +225,7 @@ final class PackagingMetadataTests: XCTestCase {
     }
 
     func testPackageVersionMetadataIsConsistentForCurrentBuild() throws {
-        let expectedVersion = "1.0.5"
+        let expectedVersion = "1.0.6"
         let appPackageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_app.sh"), encoding: .utf8)
         let packageScript = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/package_pkg.sh"), encoding: .utf8)
         let distribution = try String(contentsOf: repositoryRoot().appendingPathComponent("Packaging/distribution.xml"), encoding: .utf8)
@@ -236,7 +239,7 @@ final class PackagingMetadataTests: XCTestCase {
             XCTAssertEqual(appInfo[key] as? String, expectedVersion, "App \(key)")
             XCTAssertEqual(filesystemInfo[key] as? String, expectedVersion, "Filesystem \(key)")
         }
-        XCTAssertTrue(packageScript.contains("--version \"\(expectedVersion)\""))
+        XCTAssertTrue(packageScript.contains("--version \"$version\""))
         XCTAssertTrue(distribution.contains("version=\"\(expectedVersion)\""))
     }
 
@@ -275,13 +278,13 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(script.contains("Component payload changed the toolchain provenance marker bytes."))
     }
 
-    func testVerifierChecksAppBundledControlTools() throws {
+    func testVerifierChecksEngineBundledControlTools() throws {
         let script = try String(contentsOf: repositoryRoot().appendingPathComponent("scripts/verify_install.sh"), encoding: .utf8)
 
-        XCTAssertTrue(script.contains("/Applications/NTFS Access.app/Contents/MacOS/ntfsaccessctl"))
-        XCTAssertTrue(script.contains("/Applications/NTFS Access.app/Contents/MacOS/newfs_ntfsaccess"))
-        XCTAssertTrue(script.contains("require_payload_entry \"$payload\" \"./Applications/NTFS Access.app/Contents/MacOS/ntfsaccessctl\""))
-        XCTAssertTrue(script.contains("require_payload_entry \"$payload\" \"./Applications/NTFS Access.app/Contents/MacOS/newfs_ntfsaccess\""))
+        XCTAssertTrue(script.contains("/Library/NTFSAccess/PrivilegedRuntime/Contents/MacOS/ntfsaccessctl"))
+        XCTAssertTrue(script.contains("/Library/NTFSAccess/PrivilegedRuntime/Contents/MacOS/newfs_ntfsaccess"))
+        XCTAssertTrue(script.contains("require_payload_entry \"$payload\" \"./Library/NTFSAccess/PrivilegedRuntime/Contents/MacOS/ntfsaccessctl\""))
+        XCTAssertTrue(script.contains("require_payload_entry \"$payload\" \"./Library/NTFSAccess/PrivilegedRuntime/Contents/MacOS/newfs_ntfsaccess\""))
     }
 
     func testFilesystemBundleMountHelperDelegatesThroughProtectedRuntime() throws {
@@ -366,7 +369,7 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(uninstall.contains("stop_owned_ntfs3g_workers"))
         XCTAssertTrue(postinstall.contains("stop_existing_menu_app"))
         XCTAssertTrue(postinstall.contains("launchctl kickstart -k \"gui/$console_uid/com.ntfsaccess.menu\""))
-        XCTAssertTrue(postinstall.contains("[ \"$executable\" = \"$menu_binary\" ] || continue"))
+        XCTAssertTrue(postinstall.contains("is_dashboard_process \"$pid\" \"$executable\" \"$menu_binary\" || continue"))
         XCTAssertFalse(postinstall.contains("pgrep -f \"$menu_binary\""))
         XCTAssertTrue(postinstall.contains("remove_stale_livejob_support"))
     }
@@ -1219,11 +1222,13 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(protocolSource.contains("Read-only status calls"))
         XCTAssertTrue(protocolSource.contains("Mutating calls"))
         let listenerCreation = try XCTUnwrap(daemonSource.range(of: "let listener = NSXPCListener(machServiceName:"))
-        let requirementSetup = try XCTUnwrap(daemonSource.range(of: "listener.setConnectionCodeSigningRequirement(requirement)"))
+        let requirementSetup = try XCTUnwrap(daemonSource.range(of: "service.clientPolicy = try XPCClientCodeSigningRequirement.installedRequirement()"))
         let delegateSetup = try XCTUnwrap(daemonSource.range(of: "listener.delegate = service"))
         XCTAssertLessThan(listenerCreation.lowerBound, requirementSetup.lowerBound)
         XCTAssertLessThan(requirementSetup.lowerBound, delegateSetup.lowerBound)
         XCTAssertTrue(daemonSource.contains("XPCClientCodeSigningRequirement.installedRequirement()"))
+        XCTAssertLessThan(try XCTUnwrap(daemonSource.range(of: "connection.setCodeSigningRequirement(requirement)")?.lowerBound),
+                          try XCTUnwrap(daemonSource.range(of: "connection.resume()")?.lowerBound))
         XCTAssertTrue(daemonSource.contains("connection.exportedObject = MountdXPCSession("))
         XCTAssertTrue(daemonSource.contains("XPCClientIdentity(connection: connection)"))
         XCTAssertTrue(daemonSource.contains("connection.effectiveUserIdentifier"))
@@ -1708,7 +1713,7 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertFalse(dashboard.contains("info.circle"))
         XCTAssertTrue(dashboard.contains("if row.needsSeparateFix"))
         XCTAssertFalse(dashboard.contains("let statusButton ="))
-        for feature in ["ProgressView()", "accessibilityLabel", "row.mountButtonTitle", "toggleMount(row:",
+        for feature in ["ProgressView()", "accessibilityLabel", "row.scopedButtonTitle", "toggleMount(row:",
                         "Eject All", "Mount All", "ejectDrive(containing:", "mountAll(", "readyForBulkMount",
                         "storageBar(", "availableBytes", "selectedVolume", "selectedDisk", "spaceGeneration",
                         "DriveGroup.group", "rightToLeft", "DashboardLanguage", "ShowTips"] {
@@ -1726,8 +1731,10 @@ final class PackagingMetadataTests: XCTestCase {
         XCTAssertTrue(viewModel.contains("repairVolume"))
         XCTAssertTrue(viewModel.contains("ejectVolume"))
         XCTAssertTrue(viewModel.contains("mountPoint.isEmpty ? \"Mount\" : \"Eject\""))
-        XCTAssertTrue(viewModel.contains("return \"Ejected\""))
-        XCTAssertFalse(viewModel.contains("\"Unmounted\""))
+        XCTAssertTrue(viewModel.contains("return \"Unmounted\""))
+        XCTAssertFalse(viewModel.contains("return \"Ejected\""))
+        XCTAssertTrue(dashboard.contains("Drive not ejected. Keep it connected."))
+        XCTAssertFalse(viewModel.contains("User ejected this drive"))
         XCTAssertTrue(dashboard.contains("if !row.mountPoint.isEmpty"))
         XCTAssertTrue(dashboard.contains(".disabled(row.activity != nil)"))
         XCTAssertTrue(dashboard.contains(".disabled(!row.canToggleMount || busy)"))
@@ -1759,7 +1766,7 @@ final class PackagingMetadataTests: XCTestCase {
     }
 
     private func dashboardSources() throws -> String {
-        try ["VolumeDashboardWindowController", "DashboardView", "DriveGroupView", "DriveOverview", "DashboardStrings", "DashboardMenu"].map {
+        try ["VolumeDashboardWindowController", "DashboardView", "DriveGroupView", "DriveOverview", "PartitionViews", "DashboardStrings", "DashboardMenu"].map {
             try String(contentsOf: repositoryRoot().appendingPathComponent("Sources/NTFSMenuApp/\($0).swift"), encoding: .utf8)
         }.joined(separator: "\n")
     }

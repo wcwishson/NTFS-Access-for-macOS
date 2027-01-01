@@ -37,13 +37,19 @@ enum VolumeStatusColor: String, Sendable {
     case gray
 }
 
-struct VolumeStatusRow: Identifiable, Sendable {
+struct VolumeStatusRow: Identifiable, Equatable, Sendable {
     let id: String
     let stableIdentity: String
     let deviceIdentifier: String
     let parentWholeDisk: String
     let parentWholeDiskName: String
     let driveEjectToken: String
+    let driveEjectFailure: String
+    var driveIssue: String? {
+        guard activity != .ejectingDrive else { return nil }
+        if !driveEjectFailure.isEmpty { return driveEjectFailure }
+        return failedActivity == .ejectingDrive ? actionFailure : nil
+    }
     let volumeName: String
     let mountPoint: String
     let modeRawValue: String
@@ -110,7 +116,7 @@ struct VolumeStatusRow: Identifiable, Sendable {
         case .unsafeNTFS:
             return "Windows cleanup needed"
         case .ejected:
-            return "Ejected"
+            return "Unmounted"
         case .scanning:
             return "Scanning"
         case .disconnected:
@@ -130,6 +136,11 @@ struct VolumeStatusRow: Identifiable, Sendable {
         return mountPoint.isEmpty ? "Mount" : "Eject"
     }
 
+    var scopedButtonTitle: String {
+        guard !driveEjectToken.isEmpty else { return mountButtonTitle }
+        return mountButtonTitle == "Mount" ? "Mount Volume" : "Eject Volume"
+    }
+
     var canToggleMount: Bool {
         activity == nil && (!mountPoint.isEmpty || (primaryAction == .retryMount && isActionable))
     }
@@ -139,11 +150,9 @@ struct VolumeStatusRow: Identifiable, Sendable {
     }
 
     static func canEjectAll(_ rows: [VolumeStatusRow]) -> Bool {
-        guard let first = rows.first, !first.driveEjectToken.isEmpty,
-              rows.allSatisfy({ $0.driveEjectToken == first.driveEjectToken && $0.activity == nil }) else {
-            return false
-        }
-        return rows.contains { !$0.mountPoint.isEmpty || !$0.reason.hasPrefix("User ejected this drive") }
+        // A drive can have mounted APFS volumes even when all NTFS rows are unmounted.
+        guard let first = rows.first, !first.driveEjectToken.isEmpty else { return false }
+        return rows.allSatisfy { $0.driveEjectToken == first.driveEjectToken && $0.activity == nil }
     }
 
     var mountPointLabel: String {
@@ -164,6 +173,7 @@ struct VolumeStatusRow: Identifiable, Sendable {
         self.parentWholeDisk = dto.parentWholeDisk
         self.parentWholeDiskName = dto.parentWholeDiskName
         self.driveEjectToken = dto.driveEjectToken
+        self.driveEjectFailure = dto.driveEjectFailure
         self.volumeName = dto.volumeName
         self.mountPoint = dto.mountPoint
         self.modeRawValue = dto.modeRawValue
@@ -176,7 +186,7 @@ struct VolumeStatusRow: Identifiable, Sendable {
     }
 }
 
-struct DashboardSnapshot: Sendable {
+struct DashboardSnapshot: Equatable, Sendable {
     let rows: [VolumeStatusRow]
     let serviceHealth: ServiceHealth
     let serviceMessage: String
@@ -204,6 +214,7 @@ final class VolumeStatusViewModel {
     private struct Request {
         let token = UUID()
         let activity: VolumeActivity
+        let attachment: String
         var finished = false
         var failure: String?
     }
@@ -228,7 +239,7 @@ final class VolumeStatusViewModel {
     }
 
     private func startRefresh(_ refreshID: Int) {
-        // A poll already in flight when Mount completes may still say Ejected.
+        // A poll already in flight when Mount completes may still say Unmounted.
         // Only a snapshot requested after the reply can end the animation.
         let finished = requests.filter { $0.value.finished }
         xpcClient.getDashboardState { [weak self] result in
@@ -263,10 +274,17 @@ final class VolumeStatusViewModel {
                         .map { dto in
                             var row = VolumeStatusRow(dto: dto)
                             if let request = finished[row.id] {
+                                if request.activity == .ejectingDrive {
+                                    // The daemon keeps actual eject failures across rescans.
+                                    // Only cache client-side refusals for the same attachment.
+                                    guard request.attachment == row.driveEjectToken,
+                                          row.driveEjectFailure.isEmpty else { return row }
+                                }
                                 row.actionFailure = request.failure
                                 if request.failure != nil { row.failedActivity = request.activity }
                             } else if let last = previous[row.id], last.deviceIdentifier == row.deviceIdentifier,
-                                      last.driveEjectToken == row.driveEjectToken, last.mountPoint == row.mountPoint {
+                                      last.driveEjectToken == row.driveEjectToken, last.mountPoint == row.mountPoint,
+                                      last.driveEjectFailure == row.driveEjectFailure {
                                 // A disk-change scan can arrive immediately after a busy
                                 // refusal. Keep the explanation until a retry or state change.
                                 row.actionFailure = last.actionFailure
@@ -374,7 +392,7 @@ final class VolumeStatusViewModel {
     private func perform(_ activity: VolumeActivity, on row: VolumeStatusRow, members: [VolumeStatusRow]? = nil) {
         let ids = (members ?? [row]).map(\.id)
         guard ids.allSatisfy({ requests[$0] == nil }) else { return }
-        let request = Request(activity: activity)
+        let request = Request(activity: activity, attachment: row.driveEjectToken)
         for id in ids { requests[id] = request }
         update(isLoading: true, operationMessage: activity.rawValue)
 

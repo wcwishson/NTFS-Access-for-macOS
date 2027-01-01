@@ -32,6 +32,7 @@ public final class VolumeStateDTO: NSObject, NSSecureCoding, Encodable {
     public let parentWholeDisk: String
     public let parentWholeDiskName: String
     public let driveEjectToken: String
+    public let driveEjectFailure: String
     public let volumeName: String
     public let mountPoint: String
     public let isExternal: Bool
@@ -76,7 +77,8 @@ public final class VolumeStateDTO: NSObject, NSSecureCoding, Encodable {
         primaryAction: VolumeRecoveryActionRaw? = nil,
         isActionable: Bool? = nil,
         lastCheckedAt: Date? = nil,
-        driveEjectToken: String = ""
+        driveEjectToken: String = "",
+        driveEjectFailure: String = ""
     ) {
         let derived = VolumeStateDTO.presentation(
             mode: mode,
@@ -88,6 +90,7 @@ public final class VolumeStateDTO: NSObject, NSSecureCoding, Encodable {
         self.parentWholeDisk = parentWholeDisk ?? ""
         self.parentWholeDiskName = parentWholeDiskName ?? ""
         self.driveEjectToken = driveEjectToken
+        self.driveEjectFailure = driveEjectFailure
         self.volumeName = volumeName
         self.mountPoint = mountPoint
         self.isExternal = isExternal
@@ -108,6 +111,8 @@ public final class VolumeStateDTO: NSObject, NSSecureCoding, Encodable {
         self.parentWholeDiskName = coder.decodeObject(of: NSString.self, forKey: "parentWholeDiskName") as String? ?? ""
         self.driveEjectToken = coder.containsValue(forKey: "driveEjectToken")
             ? coder.decodeObject(of: NSString.self, forKey: "driveEjectToken") as String? ?? "" : ""
+        self.driveEjectFailure = coder.containsValue(forKey: "driveEjectFailure")
+            ? coder.decodeObject(of: NSString.self, forKey: "driveEjectFailure") as String? ?? "" : ""
         self.volumeName = coder.decodeObject(of: NSString.self, forKey: "volumeName") as String? ?? ""
         self.mountPoint = coder.decodeObject(of: NSString.self, forKey: "mountPoint") as String? ?? ""
         self.isExternal = coder.decodeBool(forKey: "isExternal")
@@ -135,6 +140,7 @@ public final class VolumeStateDTO: NSObject, NSSecureCoding, Encodable {
         coder.encode(parentWholeDisk, forKey: "parentWholeDisk")
         coder.encode(parentWholeDiskName, forKey: "parentWholeDiskName")
         coder.encode(driveEjectToken, forKey: "driveEjectToken")
+        coder.encode(driveEjectFailure, forKey: "driveEjectFailure")
         coder.encode(volumeName, forKey: "volumeName")
         coder.encode(mountPoint, forKey: "mountPoint")
         coder.encode(isExternal, forKey: "isExternal")

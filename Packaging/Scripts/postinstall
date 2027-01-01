@@ -297,6 +297,20 @@ PROCESS_COMM=""
 PROCESS_COMMAND=""
 PROCESS_START_ID=""
 
+# Only for stopping/restarting the signed-in user's dashboard. Never use
+# this predicate to authenticate or locate a privileged executable.
+is_dashboard_process() {
+  local pid="$1" actual="$2" factory="$3" uid="" home=""
+  [ "$actual" = "$factory" ] && return 0
+  local suffix="/Library/Application Support/com.ntfsaccess.menu/Dashboard/NTFS Access.app/Contents/MacOS/NTFSMenuApp"
+  [[ "$actual" == *"$suffix" ]] || return 1
+  uid="$(/bin/ps -p "$pid" -o uid=)" || return 1
+  uid="${uid//[[:space:]]/}"
+  [[ "$uid" =~ ^[1-9][0-9]*$ ]] || return 1
+  home="$(/usr/bin/perl -T -e 'my @u = getpwuid(shift); print $u[7] if @u' "$uid")" || return 1
+  [[ "$home" == /* && "$actual" = "$home$suffix" ]]
+}
+
 inspect_process() {
   local pid="$1"
   local start_before=""
@@ -391,7 +405,7 @@ wait_for_exact_processes_exit() {
       if inspect_process "$pid"; then
         executable="$PROCESS_COMM"
         [ "$PROCESS_START_ID" = "$expected_start" ] \
-          && [ "$executable" = "$expected_executable" ] && live=1
+          && is_dashboard_process "$pid" "$executable" "$expected_executable" && live=1
       else
         status=$?
         [ "$status" -eq 2 ] || return 1
@@ -404,6 +418,7 @@ wait_for_exact_processes_exit() {
   return 1
 }
 
+MENU_WAS_RUNNING=0
 stop_existing_menu_app() {
   local menu_binary="/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp"
   local output=""
@@ -429,7 +444,7 @@ stop_existing_menu_app() {
       [ "$status" -eq 2 ] && continue
       return "$status"
     fi
-    [ "$executable" = "$menu_binary" ] || continue
+    is_dashboard_process "$pid" "$executable" "$menu_binary" || continue
     menu_pids+=("$pid")
   done <<< "$output"
 
@@ -442,11 +457,12 @@ stop_existing_menu_app() {
         [ "$status" -eq 2 ] && continue
         return "$status"
       fi
-      [ "$executable" = "$menu_binary" ] \
+      is_dashboard_process "$pid" "$executable" "$menu_binary" \
         && verified_processes+=("$pid"$'\t'"$PROCESS_START_ID")
     done
   fi
   [ "${#verified_processes[@]}" -gt 0 ] || return 0
+  MENU_WAS_RUNNING=1
   for process_spec in "${verified_processes[@]}"; do
     IFS=$'\t' read -r pid expected_start <<< "$process_spec"
     signal_process_if_unchanged TERM "$pid" "$expected_start" || return 1
@@ -587,42 +603,51 @@ verify_identical_executable() {
 }
 
 verify_authenticated_executable_copies() {
-  verify_identical_executable \
-    "$APP_PATH/Contents/MacOS/NTFSMenuApp" \
-    "$PRIVILEGED_RUNTIME/Contents/MacOS/NTFSMenuApp" \
-    "protected runtime"
-  verify_identical_executable \
-    "$APP_PATH/Contents/MacOS/ntfsaccessctl" \
-    "$PRIVILEGED_RUNTIME/Contents/MacOS/ntfsaccessctl" \
-    "protected control command"
-  verify_identical_executable \
-    "$APP_PATH/Contents/MacOS/ntfsaccessctl" \
-    "$CLI_PATH" \
-    "installed control command"
-  verify_identical_executable \
-    "$APP_PATH/Contents/MacOS/newfs_ntfsaccess" \
-    "$PRIVILEGED_RUNTIME/Contents/MacOS/newfs_ntfsaccess" \
-    "protected formatter"
-  verify_identical_executable \
-    "$APP_PATH/Contents/MacOS/newfs_ntfsaccess" \
-    "$NEWFS_PATH" \
-    "installed formatter command"
-  verify_identical_executable \
-    "$APP_PATH/Contents/MacOS/newfs_ntfsaccess" \
-    "$FILESYSTEM_BUNDLE/Contents/Resources/newfs_ntfsaccess" \
-    "filesystem-bundle formatter"
+  local runtime_bin="$PRIVILEGED_RUNTIME/Contents/MacOS"
+  verify_identical_executable "$runtime_bin/ntfsaccessctl" "$CLI_PATH" "installed control command"
+  verify_identical_executable "$runtime_bin/newfs_ntfsaccess" "$NEWFS_PATH" "installed formatter command"
+  verify_identical_executable "$runtime_bin/newfs_ntfsaccess" \
+    "$FILESYSTEM_BUNDLE/Contents/Resources/newfs_ntfsaccess" "filesystem-bundle formatter"
+  if [ "$EDITION" = Full ]; then
+    local expected="" actual=""
+    expected="$(/usr/bin/plutil -extract NTFSAccessDashboardHash raw -o - "$PRIVILEGED_RUNTIME/Contents/Info.plist")" || return 1
+    actual="$(/usr/bin/codesign -dvvv "$APP_PATH" 2>&1 | /usr/bin/awk -F= '$1=="CDHash" {print $2}' | /usr/bin/xxd -r -p | /usr/bin/base64)" || return 1
+    [ -n "$expected" ] && [ "$expected" = "$actual" ] || return 1
+  else
+    [ ! -e "$APP_PATH" ] && [ ! -L "$APP_PATH" ] && [ ! -e "$AGENT_PLIST" ] && [ ! -L "$AGENT_PLIST" ] || return 1
+    if /usr/bin/plutil -extract NTFSAccessDashboardHash raw -o - "$PRIVILEGED_RUNTIME/Contents/Info.plist" >/dev/null 2>&1; then
+      return 1
+    fi
+  fi
+}
+
+remove_previous_dashboard_for_light() {
+  # Only remove previously installed, authenticated payloads that are already
+  # captured in the upgrade transaction. Never follow user paths as root.
+  if [ -e "$AGENT_PLIST" ] || [ -L "$AGENT_PLIST" ]; then
+    validate_agent_plist "$AGENT_PLIST" || return 1
+    /usr/bin/cmp -s "$AGENT_PLIST" "$ROLLBACK_AGENT" || return 1
+    /bin/rm -f "$AGENT_PLIST" || return 1
+  fi
+  if [ -e "$APP_PATH" ] || [ -L "$APP_PATH" ]; then
+    validate_snapshot_tree "$APP_PATH" app || return 1
+    [ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$APP_PATH/Contents/Info.plist")" = com.ntfsaccess.menu ] || return 1
+    /usr/bin/diff -qr "$APP_PATH" "$ROLLBACK_APP" >/dev/null || return 1
+    /bin/rm -rf "$APP_PATH" || return 1
+  fi
+  return 0
 }
 
 repair_privileged_install_paths() {
   local path=""
 
-  /usr/bin/codesign --verify --deep --strict "$APP_PATH"
-  validate_payload_tree_for_repair "$APP_PATH" "application bundle"
+  if [ "$EDITION" = Full ]; then /usr/bin/codesign --verify --deep --strict --verbose=1 "$APP_PATH"; fi
+  if [ "$EDITION" = Full ]; then validate_payload_tree_for_repair "$APP_PATH" "application bundle"; fi
   validate_payload_tree_for_repair "$FILESYSTEM_BUNDLE" "filesystem bundle"
   validate_payload_tree_for_repair "$TOOLCHAIN_ROOT" "managed toolchain"
   /usr/bin/codesign --verify --deep --strict "$PRIVILEGED_RUNTIME"
   verify_authenticated_executable_copies
-  repair_payload_tree "$APP_PATH" "application bundle"
+  if [ "$EDITION" = Full ]; then repair_payload_tree "$APP_PATH" "application bundle"; fi
   # Installer normally delivers these files with their final ownership
   # and modes. Avoid rewriting protected helpers on every upgrade.
   if ! verify_payload_tree "$FILESYSTEM_BUNDLE"; then
@@ -666,7 +691,7 @@ repair_privileged_install_paths() {
 
   repair_file_mode "$UNINSTALL_PATH" 755 "uninstaller"
   repair_file_mode "$DAEMON_PLIST" 644 "mount daemon plist"
-  repair_file_mode "$AGENT_PLIST" 644 "menu agent plist"
+  if [ "$EDITION" = Full ]; then repair_file_mode "$AGENT_PLIST" 644 "menu agent plist"; fi
   repair_file_mode "$NEWFS_PATH" 755 "formatter command"
   repair_file_mode "$CLI_PATH" 755 "control command"
 }
@@ -836,7 +861,7 @@ require_path_metadata() {
 }
 
 verify_privileged_installation() {
-  verify_payload_tree "$APP_PATH"
+  if [ "$EDITION" = Full ]; then verify_payload_tree "$APP_PATH"; fi
   verify_payload_tree "$FILESYSTEM_BUNDLE"
   require_path_metadata "$FILESYSTEM_BUNDLE/Contents/Resources/mount_ntfsaccess" 755
   require_path_metadata "$FILESYSTEM_BUNDLE/Contents/Resources/ntfsaccess.util" 755
@@ -846,13 +871,13 @@ verify_privileged_installation() {
   require_path_metadata "$APP_SUPPORT" 755
   require_path_metadata "$UNINSTALL_PATH" 755
   require_path_metadata "$DAEMON_PLIST" 644
-  require_path_metadata "$AGENT_PLIST" 644
+  if [ "$EDITION" = Full ]; then require_path_metadata "$AGENT_PLIST" 644; fi
   require_path_metadata "$NEWFS_PATH" 755
   require_path_metadata "$CLI_PATH" 755
-  /usr/bin/codesign --verify --deep --strict "$APP_PATH"
+  if [ "$EDITION" = Full ]; then /usr/bin/codesign --verify --deep --strict "$APP_PATH"; fi
   validate_runtime_bundle "$PRIVILEGED_RUNTIME"
   validate_daemon_plist "$DAEMON_PLIST" "$PRIVILEGED_EXECUTABLE"
-  validate_agent_plist "$AGENT_PLIST"
+  if [ "$EDITION" = Full ]; then validate_agent_plist "$AGENT_PLIST"; fi
   verify_authenticated_executable_copies
 }
 
@@ -1273,7 +1298,7 @@ wait_for_gui_service_running() {
     if [[ "$pid" =~ ^[0-9]+$ ]]; then
       executable="$(/bin/ps -p "$pid" -o comm= 2>/dev/null)" || executable=""
       executable="${executable#"${executable%%[![:space:]]*}"}"
-      [ "$executable" = "$expected_executable" ] && return 0
+      is_dashboard_process "$pid" "$executable" "$expected_executable" && return 0
     fi
     /bin/sleep 1
     waited=$((waited + 1))
@@ -1474,6 +1499,11 @@ recover_install_failure() {
   set +e
   if [ "$TRANSACTION_RECOVERY_ARMED" -eq 1 ] && [ "$TRANSACTION_COMMITTED" -eq 0 ]; then
     if restore_previous_install; then
+      # Retire the journal only after the original payload and services
+      # have passed verification. Interrupted recovery still needs both.
+      if remove_upgrade_transaction; then
+        remove_managed_rollback_snapshot || echo "Warning: retained the recovery snapshot." >&2
+      fi
       echo "Error: candidate activation failed; the complete previous NTFS Access installation was restored." >&2
     else
       rollback_candidate_swaps >/dev/null 2>&1 || true
@@ -1694,6 +1724,20 @@ trap 'recover_install_failure $?' ERR
 
 remove_stale_livejob_support || recover_install_failure 1
 stop_existing_menu_app
+/usr/bin/codesign --verify --deep --strict "$PRIVILEGED_RUNTIME"
+[ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$PRIVILEGED_RUNTIME/Contents/Info.plist")" = com.ntfsaccess.mountd ] || recover_install_failure 1
+EDITION="$(/usr/bin/plutil -extract NTFSAccessEdition raw -o - "$PRIVILEGED_RUNTIME/Contents/Info.plist")"
+case "$EDITION" in
+  Full) ;;
+  Light)
+    if [ -f "$ROLLBACK_AGENT_MARKER" ]; then
+      previous_uid="$(<"$ROLLBACK_AGENT_MARKER")"
+      /bin/launchctl bootout "gui/$previous_uid/com.ntfsaccess.menu" >/dev/null 2>&1 || true
+    fi
+    remove_previous_dashboard_for_light || recover_install_failure 1
+    ;;
+  *) recover_install_failure 1 ;;
+esac
 repair_privileged_install_paths
 verify_privileged_installation
 write_upgrade_transaction_value state candidate-active
@@ -1709,7 +1753,14 @@ if ! bootstrap_system_service_with_retry \
 fi
 
 console_uid="$(/usr/bin/stat -f '%u' /dev/console 2>/dev/null || echo '')"
-if [ -n "$console_uid" ] && [ "$console_uid" != "0" ]; then
+if [ "$EDITION" = Light ] && [[ "$console_uid" =~ ^[1-9][0-9]*$ ]]; then
+  /bin/launchctl bootout "gui/$console_uid/com.ntfsaccess.menu" >/dev/null 2>&1 || true
+  if launchctl_service_state "gui/$console_uid/com.ntfsaccess.menu"; then
+    recover_install_failure 1
+  else
+    [ "$?" -eq 1 ] || recover_install_failure 1
+  fi
+elif [ "$EDITION" = Full ] && [ -n "$console_uid" ] && [ "$console_uid" != "0" ]; then
   agent_disabled="$(recorded_launchd_disabled_state "$ROLLBACK_AGENT_DISABLED")" || recover_install_failure 1
   if /bin/launchctl bootout "gui/$console_uid" "$AGENT_PLIST" >/dev/null 2>&1; then
     :
@@ -1738,6 +1789,14 @@ TRANSACTION_RECOVERY_ARMED=0
 trap - ERR
 remove_managed_rollback_snapshot || echo "Warning: retained verified rollback evidence at $ROLLBACK_ROOT" >&2
 remove_upgrade_transaction || echo "Warning: retained upgrade transaction journal at $UPGRADE_TRANSACTION_ROOT" >&2
+
+# A running app should reopen after an upgrade even when login launch is
+# disabled. Reopen as the console user without changing their login setting.
+if [[ "$EDITION" = Full && "$MENU_WAS_RUNNING" == 1 && "${agent_disabled:-}" == 1 && "$console_uid" =~ ^[1-9][0-9]*$ ]] \
+    && [ "$(/usr/bin/stat -f '%u' /dev/console)" = "$console_uid" ]; then
+  /bin/launchctl asuser "$console_uid" /usr/bin/sudo -n -u "#$console_uid" \
+    /usr/bin/open -gj "$APP_PATH" || echo "Could not reopen NTFS Access." >&2
+fi
 
 /usr/sbin/diskutil listFilesystems >/dev/null 2>&1 || true
 

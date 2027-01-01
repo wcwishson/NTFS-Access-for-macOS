@@ -469,8 +469,6 @@ public enum DependencyChecker {
         }
 
         directories.append(contentsOf: [
-            NTFSAccessPaths.appBundledToolchainBinPath,
-            NTFSAccessPaths.appBundledToolchainSbinPath,
             NTFSAccessPaths.managedToolchainBinPath,
             NTFSAccessPaths.managedToolchainSbinPath,
             "/opt/homebrew/bin",

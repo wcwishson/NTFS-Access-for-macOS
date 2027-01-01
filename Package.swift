@@ -55,7 +55,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "NTFSMenuApp",
-            dependencies: ["NTFSAccessControl", "NTFSMountDaemonCore", "NTFSAccessCore", "NTFSAccessShared"],
+            dependencies: ["NTFSAccessControl", "NTFSAccessCore", "NTFSAccessShared"],
             exclude: ["Resources"]
         ),
         .executableTarget(

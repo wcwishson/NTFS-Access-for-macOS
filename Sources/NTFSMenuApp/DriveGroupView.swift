@@ -11,13 +11,19 @@ struct DriveGroupView: View {
     private var focused: VolumeStatusRow { chosen ?? group.first }
     private var metrics: DriveStorage? { model.storage[focused.id] }
     private var busy: Bool { model.mountingGroup == group.id }
+    private var layout: DriveLayout? { model.layout(group) }
     private var visibleRows: [VolumeStatusRow] { chosen.map { [$0] } ?? group.rows }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                summary
-                if let chosen {
+                if let sibling = model.sidebarSelection?.sibling,
+                   let partition = layout?.partitions.first(where: { $0.volumes.contains { $0.id == sibling } }),
+                   let volume = partition.volumes.first(where: { $0.id == sibling }) {
+                    driveWarning
+                    SiblingVolumeDetail(model: model, partition: partition, volume: volume)
+                } else if let chosen {
+                    summary.allowsHitTesting(false)
                     volumeList
                     if let metrics, !chosen.mountPoint.isEmpty, let used = metrics.usedBytes,
                        let free = metrics.availableBytes, let total = metrics.volumeBytes, total > 0 {
@@ -25,9 +31,9 @@ struct DriveGroupView: View {
                     }
                     volumeDetails(chosen)
                 } else {
-                    DriveOverview(t: t, info: driveInfo, reading: model.readingDrive, storage: metrics) {
-                        volumeList
-                    }
+                    summary.allowsHitTesting(false)
+                    volumeList
+                    DriveOverview(t: t, info: driveInfo, reading: model.readingDrive, storage: metrics)
                 }
             }.padding(.horizontal, 28).padding(.vertical, 24).frame(maxWidth: 940, alignment: .topLeading)
              .frame(maxWidth: .infinity)
@@ -39,40 +45,112 @@ struct DriveGroupView: View {
         return info
     }
 
+    @ViewBuilder private var driveWarning: some View {
+        if group.rows.contains(where: { $0.activity == .ejectingDrive }) {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text(t("Keep the drive connected until ejection finishes."))
+                    .fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12).background(.quinary, in: RoundedRectangle(cornerRadius: 12))
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("eject-progress-\(group.id)")
+        } else if let issue = group.rows.compactMap(\.driveIssue).first {
+            let busy = issue.localizedCaseInsensitiveContains("in use") || issue.localizedCaseInsensitiveContains("busy")
+            Label {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(t("Drive not ejected. Keep it connected.")).fontWeight(.semibold)
+                    Text(t(busy ? "Wait for transfers to finish, close open files and try Eject All again." : "Check Finder and try Eject All again."))
+                        .font(.callout)
+                }
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12).background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("eject-failed-\(group.id)")
+        }
+    }
+
     private var volumeList: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Text(t(chosen == nil ? (visibleRows.count == 1 ? "Volume" : "Volumes") : "Status")).font(.headline)
-                Spacer()
-                if chosen == nil, group.attachmentToken != nil {
-                    if busy, let progress = model.mountProgress {
-                        ProgressView().controlSize(.small)
-                        Text("\(t("Mounting…")) \(progress.index)/\(progress.count)")
-                            .font(.callout.weight(.medium)).monospacedDigit()
-                    } else if group.mountCandidates.count > 1 {
-                        Button(t("Mount All")) { model.mountAll(group) }
-                            .accessibilityIdentifier("mount-all-\(group.id)")
-                            .disabled(model.mountingGroup != nil || group.rows.contains { $0.activity != nil })
-                    }
-                    Button(t("Eject All")) { model.actions.ejectDrive(containing: focused) }
-                        .accessibilityIdentifier("eject-all-\(group.id)")
-                        .disabled(busy || !VolumeStatusRow.canEjectAll(group.rows))
-                        .help(model.tips ? t("Eject the entire drive, including non-NTFS partitions.") : "")
+            if chosen == nil, group.attachmentToken != nil {
+                ViewThatFits(in: .horizontal) {
+                    HStack { driveScope; Spacer(); driveActions.fixedSize() }
+                    VStack(alignment: .leading, spacing: 8) { driveScope; driveActions }
                 }
+                if let layout {
+                    PartitionBar(layout: layout).allowsHitTesting(false)
+                } else {
+                    Text(t("Partition details unavailable. Showing NTFS only."))
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            } else {
+                Text(t(chosen == nil ? (visibleRows.count == 1 ? "Volume" : "Volumes") : "Status")).font(.headline)
             }
-            if let failed = group.rows.first(where: { $0.failedActivity == .ejectingDrive }) {
-                // The volume used to request a drive eject may not be the one in use.
-                Label(failed.guidance(t), systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            driveWarning
+            if chosen == nil, let issue = model.mountIssue, issue.token == group.attachmentToken {
+                Label(t(issue.message), systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             VStack(spacing: 0) {
-                ForEach(visibleRows) { row in
-                    if row.id != visibleRows.first?.id { Divider().padding(.horizontal, 16) }
-                    volume(row)
+                if chosen == nil, let layout {
+                    ForEach(layout.partitions) { partition in
+                        if partition.id != layout.partitions.first?.id { Divider().padding(.horizontal, 16) }
+                        if let row = group.rows.first(where: { $0.deviceIdentifier == partition.device }) {
+                            volume(row)
+                        } else {
+                            SiblingPartitionRow(model: model, disk: group.id, partition: partition,
+                                                tint: partition.tint(in: layout))
+                        }
+                    }
+                } else {
+                    ForEach(visibleRows) { row in
+                        if row.id != visibleRows.first?.id { Divider().padding(.horizontal, 16) }
+                        volume(row)
+                    }
                 }
             }
             .background(.quinary, in: RoundedRectangle(cornerRadius: 19, style: .continuous))
         }
+    }
+
+    private var driveScope: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(t("Entire drive")).font(.headline)
+            if let layout {
+                Text(t("Partitions") + " " + String(layout.partitions.count) + "  ·  " +
+                     t("Volumes") + " " + String(layout.volumeCount))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }.fixedSize(horizontal: true, vertical: false).allowsHitTesting(false)
+    }
+
+    private var driveActions: some View {
+        HStack(spacing: 10) {
+            if busy, let progress = model.mountProgress {
+                ProgressView().controlSize(.small)
+                Text("\(t("Mounting…")) \(progress.index)/\(progress.count)")
+                    .font(.callout.weight(.medium)).monospacedDigit()
+            } else {
+                Button { model.mountAll(group) } label: {
+                    Label(t("Mount All"), systemImage: "arrow.up.circle")
+                }
+                .accessibilityIdentifier("mount-all-\(group.id)")
+                .disabled(model.mountingGroup != nil || group.rows.contains { $0.activity != nil } ||
+                          layout == nil || (group.mountCandidates.isEmpty && layout?.nativeCandidates.isEmpty == true))
+                .help(t("Mount all available volumes on this drive."))
+            }
+            Button { model.actions.ejectDrive(containing: focused) } label: {
+                Label(t("Eject All"), systemImage: "eject")
+            }
+            .accessibilityIdentifier("eject-all-\(group.id)")
+            .disabled(busy || !VolumeStatusRow.canEjectAll(group.rows))
+            .help(t("Eject the entire drive, including non-NTFS partitions."))
+        }.labelStyle(.titleAndIcon).controlSize(.large)
     }
 
     private var summary: some View {
@@ -85,7 +163,7 @@ struct DriveGroupView: View {
                 Text(verbatim: chosen?.displayName ?? group.first.driveDisplayName)
                     .font(.system(size: 25, weight: .semibold)).lineLimit(2).truncationMode(.middle)
                 Text(chosen == nil ? "\(t("External drive")) · \(group.id)"
-                     : "\(t("Volume")) · \(group.first.driveDisplayName)")
+                     : "NTFS · \(t("Volume")) · \(group.first.driveDisplayName)")
                     .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 4)
@@ -100,7 +178,8 @@ struct DriveGroupView: View {
 
     private func volume(_ row: VolumeStatusRow) -> some View {
         let compactEjected = row.presentationState == .ejected && row.actionFailure == nil && visibleRows.count > 1
-        let guidance = compactEjected || row.failedActivity == .ejectingDrive ? "" : row.guidance(t)
+        let showingDriveIssue = row.driveIssue != nil && (row.failedActivity == .ejectingDrive || row.presentationState == .ejected)
+        let guidance = compactEjected || showingDriveIssue ? "" : row.guidance(t)
         return VStack(alignment: .leading, spacing: 12) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) {
@@ -112,7 +191,7 @@ struct DriveGroupView: View {
                     identity(row)
                     controls(row)
                 }
-            }
+            }.frame(maxWidth: .infinity, alignment: .leading)
             if !guidance.isEmpty {
                 Text(guidance).foregroundStyle(row.actionFailure == nil ? Color.secondary : .red)
                     .lineLimit(chosen == nil ? 2 : nil).fixedSize(horizontal: false, vertical: true)
@@ -142,7 +221,7 @@ struct DriveGroupView: View {
                     badge(row)
                 }
                 if chosen == nil, let bytes = model.storage[row.id]?.partitionBytes {
-                    Text(capacity(bytes)).font(.callout).foregroundStyle(.secondary)
+                    Text("NTFS · " + capacity(bytes)).font(.callout).foregroundStyle(.secondary)
                 }
             }
         }
@@ -150,16 +229,18 @@ struct DriveGroupView: View {
 
     @ViewBuilder
     private func controls(_ row: VolumeStatusRow) -> some View {
-        if #available(macOS 26, *) {
+        // Keep live glass on the single-volume page. Repeating it in every
+        // drive row makes the compositor update several effects per scroll.
+        if #available(macOS 26, *), selectedVolume != nil {
             GlassEffectContainer(spacing: 6) {
-                buttons(row).buttonStyle(.glass)
+                buttons(row, glass: true).buttonStyle(.glass)
             }
         } else {
-            buttons(row).buttonStyle(.bordered)
+            buttons(row, glass: false).buttonStyle(.bordered)
         }
     }
 
-    private func buttons(_ row: VolumeStatusRow) -> some View {
+    private func buttons(_ row: VolumeStatusRow, glass: Bool) -> some View {
         HStack(spacing: 10) {
             if row.needsSeparateFix {
                 Button(t("Fix")) {
@@ -172,19 +253,19 @@ struct DriveGroupView: View {
                 Button { model.actions.openInFinder(row: row) } label: {
                     Label(t("Open"), systemImage: "folder").labelStyle(.titleAndIcon)
                 }
-                .prominentAction(true)
+                .prominentAction(true, glass: glass)
                 .disabled(row.activity != nil)
                 .accessibilityLabel(t("Open in Finder"))
                 .help(model.tips ? t("Open in Finder") : "")
             }
             Button { model.actions.toggleMount(row: row) } label: {
-                Label(t(row.mountButtonTitle), systemImage: row.mountPoint.isEmpty ? "arrow.up.circle" : "eject")
+                Label(t(row.scopedButtonTitle), systemImage: row.mountPoint.isEmpty ? "arrow.up.circle" : "eject")
                     .labelStyle(.titleAndIcon)
             }
-            .prominentAction(row.mountPoint.isEmpty && row.canToggleMount)
-            .accessibilityLabel(t(row.mountButtonTitle))
+            .prominentAction(row.mountPoint.isEmpty && row.canToggleMount, glass: glass)
+            .accessibilityLabel(t(row.scopedButtonTitle) + " " + row.displayName)
             .disabled(!row.canToggleMount || busy)
-            .help(model.tips ? t(row.mountPoint.isEmpty ? "Mount" : "Eject only this partition.") : "")
+            .help(model.tips ? t(row.mountPoint.isEmpty ? "Mount only this volume." : "Eject only this partition.") : "")
         }
         .controlSize(.large)
     }
@@ -290,10 +371,10 @@ private extension VolumeStatusRow {
 }
 
 private extension View {
-    @ViewBuilder func prominentAction(_ enabled: Bool) -> some View {
+    @ViewBuilder func prominentAction(_ enabled: Bool, glass: Bool) -> some View {
         if !enabled {
             self
-        } else if #available(macOS 26, *) {
+        } else if #available(macOS 26, *), glass {
             self.buttonStyle(.glassProminent)
         } else {
             self.buttonStyle(.borderedProminent)

@@ -1,16 +1,20 @@
 import AppKit
 import Darwin
-import NTFSMountDaemonCore
+import NTFSAccessControl
+import NTFSAccessCore
+import NTFSAccessShared
 
-if let helperIndex = CommandLine.arguments.firstIndex(of: "--mount-helper") {
-    let helperArguments = Array(CommandLine.arguments.dropFirst(helperIndex + 1))
-    Darwin.exit(MountHelperProcess.run(arguments: helperArguments))
-}
+guard getuid() != 0, geteuid() != 0,
+      !CommandLine.arguments.contains("--mount-helper"),
+      !CommandLine.arguments.contains("--mountd") else { exit(EX_USAGE) }
 
-if CommandLine.arguments.contains("--mountd") {
-    MountDaemonProcess.run()
-    Darwin.exit(0)
-}
+// A previous per-user update may remain after switching to Light or uninstalling.
+if Bundle.main.bundlePath != NTFSAccessPaths.appBundlePath,
+   DashboardInstallation.appPaths.contains(Bundle.main.bundlePath),
+   DashboardInstallation.activeCopyIsUnavailable { exit(EX_UNAVAILABLE) }
+DashboardInstallation.startUpdatedCopyIfPresent()
+if CommandLine.arguments.contains("--dashboard-restart"),
+   (try? XPCClient().getServiceStateSync(timeout: 6)) == nil { exit(EX_UNAVAILABLE) }
 
 let app = NSApplication.shared
 let delegate = AppController()

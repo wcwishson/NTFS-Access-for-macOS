@@ -33,13 +33,21 @@ struct NTFSAccessCtlMain {
         let takesArguments = ["list-volumes", "dashboard", "details", "drive-info", "notifications", "durability",
                               "scan-now", "retry-mounts", "repair-volume", "mount", "fix", "eject-volume",
                               "eject", "open", "mount-all", "eject-all", "partition-ntfs", "tail-log",
-                              "settings", "report"]
+                              "settings", "report", "apply-signed-update", "install-update", "install-dashboard"]
         if !args.isEmpty && !takesArguments.contains(command) {
             throw AppError(message: "Unexpected arguments for \(command).")
         }
+        if DashboardInstallation.edition == "Light",
+           ["show", "quit", "settings", "install-update", "download-update", "install-dashboard"].contains(command) {
+            throw Failure(code: "light_edition", message: "This command requires Full. To stay on Light, use the Light installer.")
+        }
         switch command {
         case "help", "--help", "-h": printHelp()
-        case "version", "--version": emit(["version": ReleaseCheck.current], ReleaseCheck.current)
+        case "version", "--version":
+            let version = ReleaseCheck.current
+            emit(["version": version, "edition": DashboardInstallation.edition ?? "Legacy",
+                  "dashboardHash": DashboardInstallation.dashboardHash ?? "",
+                  "engineVersion": DashboardInstallation.engineVersion ?? version], version)
         case "doctor": runDoctor()
         case "status": try runStatus()
         case "list-volumes": try runListVolumes(arguments: args)
@@ -56,6 +64,46 @@ struct NTFSAccessCtlMain {
         case "tail-log": try runTailLog(arguments: args)
         case "settings": try settings(args)
         case "report": try report(args)
+        case "apply-signed-update":
+            do { try UpdateInstallation.apply(args) }
+            catch UpdateError.mounted { exit(20) }
+            catch UpdateError.busy { exit(21) }
+            catch UpdateError.signature { exit(22) }
+            catch UpdateError.systemInstaller { exit(23) }
+        case "install-dashboard":
+            try asUser()
+            guard args.count == 1 else { throw AppError(message: "Use install-dashboard DIRECTORY.") }
+            let folder = URL(fileURLWithPath: args[0], isDirectory: true)
+            let data = try Data(contentsOf: folder.appendingPathComponent("NTFSAccess-dashboard.json"))
+            guard let ticket = DashboardRelease.verified(data) else { throw UpdateError.signature }
+            let archive = try Data(contentsOf: folder.appendingPathComponent("NTFSAccess-dashboard.zip"))
+            try await DashboardInstallation.install(ticket: data, archive: archive, expected: ticket.version)
+            emit(["version": ticket.version, "component": "dashboard"], "Dashboard updated.")
+        case "download-update":
+            try asUser()
+            let release = try await ReleaseCheck.latestRelease()
+            if release.available {
+                let verified = try await SignedUpdate.prepare(release)
+                emit(["state": "ready", "component": verified.component, "version": verified.version], "Ready to install " + verified.version)
+            } else {
+                emit(["state": "current", "version": release.installed], "Up to date")
+            }
+        case "update-status":
+            try asUser()
+            if DashboardInstallation.edition == "Light" {
+                emit(["state": "manual", "edition": "Light", "version": ReleaseCheck.current], "Use the Light installer to update.")
+            } else if let staged = await SignedUpdate.cached() {
+                emit(["state": "ready", "component": staged.component, "version": staged.version], "Ready to install " + staged.version)
+            } else {
+                emit(["state": "idle", "version": ReleaseCheck.current], "No verified update downloaded.")
+            }
+        case "install-update":
+            try asUser()
+            guard args.count == 2, args[0] == "--version" else {
+                throw AppError(message: "Use install-update --version X.Y.Z with the downloaded version.")
+            }
+            try await UpdateInstallation.install(version: args[1])
+            emit(["state": "installed", "version": args[1]], "Installed " + args[1])
         case "check-update":
             try asUser()
             let release = try await ReleaseCheck.latestRelease()
@@ -163,16 +211,17 @@ struct NTFSAccessCtlMain {
         try admin()
         let group = try DriveCommands(disk: args[1], rows: client.getVolumeStatesSync(), expected: args[3])
         if command == "eject-all" {
-            guard group.canEject, let anchor = group.members.first else {
+            guard let anchor = group.members.first else {
                 throw Failure(code: "unavailable", message: "Eject All is unavailable for this drive.")
             }
             try printSuccessfulOperation(client.ejectDriveSync(stableIdentity: anchor.stableIdentity, token: group.token))
         } else {
-            let mounted = try group.mountAll(snapshot: { try client.getVolumeStatesSync() }) { id in
-                let reply = try client.repairVolumeSync(stableIdentity: id, action: .retryMount)
-                guard reply.success else { throw Failure(code: "operation_failed", message: reply.message) }
+            let result = try group.mountAll(client: client)
+            guard result.offline.isEmpty else {
+                throw Failure(code: "partial_mount", message: "Still offline: " + result.offline.joined(separator: ", ")
+                              + ". Check dashboard for locked or unsupported volumes.", mountResult: result)
             }
-            emit(["mounted": mounted], "Mounted " + mounted.joined(separator: ", "))
+            emit(result, result.mounted.isEmpty ? "All volumes already mounted." : "Mounted " + result.mounted.joined(separator: ", "))
         }
     }
 
@@ -204,7 +253,7 @@ struct NTFSAccessCtlMain {
         let workspace = NSWorkspace.shared
         if command == "quit" {
             let apps = NSRunningApplication.runningApplications(withBundleIdentifier: DashboardPreferences.domain)
-                .filter { $0.bundleURL?.path == "/Applications/NTFS Access.app" }
+                .filter { $0.bundleURL.map { DashboardInstallation.appPaths.contains($0.path) } == true }
             guard apps.allSatisfy({ $0.terminate() }) else {
                 throw Failure(code: "operation_failed", message: "The menu app could not be asked to quit.")
             }
@@ -572,7 +621,7 @@ struct NTFSAccessCtlMain {
           scan-now [--wait] | retry-mounts [--wait]
           mount SELECTOR | eject SELECTOR | fix SELECTOR | eject-volume SELECTOR
           repair-volume SELECTOR [--action retryMount|retryWritableTakeover|rescan]
-          mount-all --disk diskX --token TOKEN
+          mount-all --disk diskX --token TOKEN (NTFS and supported macOS volumes)
           eject-all --disk diskX --token TOKEN (entire drive, including other formats)
           notifications [status|on|off]
           durability [status|performance|balanced|conservative]
@@ -583,7 +632,9 @@ struct NTFSAccessCtlMain {
           language accepts system, en, zh, ar, fr, ru, es
           appearance accepts system, light, dark
           show | quit | open SELECTOR | disk-utility | privacy-settings
-          check-update | github | like | star | releases
+          check-update | download-update | update-status | install-update --version X.Y.Z
+          install-dashboard DIRECTORY (signed dashboard update for Full)
+          github | like | star | releases
         Preview only
           partition-ntfs --disk /dev/diskX --names NameA,NameB[,NameC] --dry-run
         """

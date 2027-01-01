@@ -64,7 +64,7 @@ public final class NTFSOrchestrator {
     private var transientManagedMountProbeFailures: Set<String> = []
     private var userEjectedStableIdentities: Set<String> = []
     private static let partitionEjectedReason = "User ejected this partition. Click Mount to use it again."
-    private static let driveEjectedReason = "User ejected this drive. Reconnect it or click Mount to use it again."
+    private static let driveHoldReason = "User unmounted this volume. Automatic mounting is paused."
     var resolveEjectTarget: (String, String) -> DriveEjectTarget? = DriveEjectTarget.resolve
     var ejectPhysicalDrive: (DriveEjectTarget, () throws -> Void) throws -> Void = MountedFilesystemUnmounter.ejectPhysicalDrive
     let driveEjections: DriveEjectionTracker
@@ -278,6 +278,9 @@ public final class NTFSOrchestrator {
             }
             // Stay on the scan queue through both phases, so a disk-change scan
             // cannot mount a sibling between the whole-disk unmount and eject.
+            // An approval callback only observes intent, and may never run if a
+            // sibling refuses to unmount. Pause automatic remounts in either case.
+            driveEjections.record(drive.disk, matching: String(format: "ioregistry-%016llx", drive.wholeID))
             attempted = true
             try ejectPhysicalDrive(drive) {
                 for volume in volumes {
@@ -287,18 +290,16 @@ public final class NTFSOrchestrator {
         } catch {
             scanner.invalidateInventoryCache()
             invalidateMountObservationCache()
-            return (knownResult(.error, "Eject All failed: \(error.localizedDescription)"), attempted ? .failed : .rejected)
+            return (knownResult(.error, "Drive not ejected. Keep it connected. \(error.localizedDescription)"),
+                    attempted ? .failed : .rejected)
         }
 
-        // A successful eject can leave BSD nodes behind. Hold only the same
-        // physical attachment, even when the approval callback was unavailable.
-        driveEjections.record(drive.disk, matching: String(format: "ioregistry-%016llx", drive.wholeID))
         scanner.invalidateInventoryCache()
         invalidateMountObservationCache()
         for state in members {
             clearTracking(for: state.stableIdentity)
             knownStates[state.stableIdentity] = state.transition(
-                mountPoint: "", mode: .unmounted, reason: Self.driveEjectedReason
+                mountPoint: "", mode: .unmounted, reason: Self.driveHoldReason
             )
         }
         return (reconcileResult(from: knownStates, lastError: ""), .ejected)
@@ -1212,7 +1213,7 @@ public final class NTFSOrchestrator {
     // trying another mount method. Check again at each mutation boundary.
     private func checkForEject(_ volume: DiskVolume) throws {
         if driveEjections.holds(volume) {
-            throw AppError(message: "User ejected this drive. Automatic mounting paused.")
+            throw AppError(message: "Drive eject requested. Automatic mounting paused.")
         }
     }
 
@@ -2195,7 +2196,7 @@ public final class NTFSOrchestrator {
         clearTracking(for: id)
         return ManagedVolumeState(
             volume: displayVolume, mountPoint: "", mode: .unmounted,
-            reason: Self.driveEjectedReason,
+            reason: Self.driveHoldReason,
             lastTransitionAt: now()
         )
     }

@@ -37,7 +37,7 @@ public enum MountHelperProcess {
         }
 
         guard let ntfs3gPath = resolveToolPath(named: "ntfs-3g") else {
-            writeDiagnostic("NTFS Access mount helper: ntfs-3g not found in the app bundle or managed /Library toolchain")
+            writeDiagnostic("NTFS Access mount helper: ntfs-3g not found in the managed /Library toolchain")
             return 72
         }
 
@@ -518,26 +518,6 @@ public enum MountHelperProcess {
         return [normalizedDevice]
     }
 
-    static func bundledToolPath(
-        named binaryName: String,
-        appExecutablePath: String = CommandLine.arguments[0],
-        fileManager: FileManager = .default
-    ) -> String? {
-        let executableURL = URL(fileURLWithPath: appExecutablePath).resolvingSymlinksInPath()
-        let contentsURL = executableURL
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let candidate = contentsURL
-            .appendingPathComponent("Library/NTFSAccess/toolchain/bin")
-            .appendingPathComponent(binaryName)
-            .path
-
-        if fileManager.isExecutableFile(atPath: candidate) {
-            return candidate
-        }
-        return nil
-    }
-
     static func managedToolPath(
         named binaryName: String,
         fileManager: FileManager = .default
@@ -556,18 +536,14 @@ public enum MountHelperProcess {
 
     static func resolveToolPath(
         named binaryName: String,
-        appExecutablePath: String = CommandLine.arguments[0],
         fileManager: FileManager = .default,
         trustedPath: (String, String) -> Bool = { path, name in
             DependencyChecker.isTrustedToolPath(path, binaryName: name)
         }
     ) -> String? {
-        let candidates = [
-            bundledToolPath(named: binaryName, appExecutablePath: appExecutablePath, fileManager: fileManager),
-            managedToolPath(named: binaryName, fileManager: fileManager)
-        ].compactMap { $0 }
-
-        return candidates.first(where: { trustedPath($0, binaryName) })
+        guard let tool = managedToolPath(named: binaryName, fileManager: fileManager),
+              trustedPath(tool, binaryName) else { return nil }
+        return tool
     }
 
     private static func plistDictionary(from output: String) -> [String: Any]? {

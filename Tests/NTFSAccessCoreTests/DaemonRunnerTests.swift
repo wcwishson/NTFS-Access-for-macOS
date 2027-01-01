@@ -476,7 +476,7 @@ final class DaemonRunnerTests: XCTestCase {
                 gid: 0,
                 executablePath: NTFSAccessPaths.privilegedRuntimeExecutablePath
             ).kind,
-            .menuApp
+            .unknown
         )
         XCTAssertEqual(
             XPCClientIdentity(

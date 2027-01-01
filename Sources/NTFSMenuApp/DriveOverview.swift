@@ -2,12 +2,11 @@ import Foundation
 import NTFSAccessCore
 import SwiftUI
 
-struct DriveOverview<Volumes: View>: View {
+struct DriveOverview: View {
     let t: DashboardStrings
     let info: DriveInfo?
     let reading: Bool
     let storage: DriveStorage?
-    @ViewBuilder let volumes: () -> Volumes
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -39,7 +38,6 @@ struct DriveOverview<Volumes: View>: View {
                     connection
                 }
             }
-            volumes()
             if let health = info?.health { counters(health) }
         }
         .accessibilityIdentifier("drive-overview")
@@ -132,12 +130,14 @@ struct DriveOverview<Volumes: View>: View {
         .frame(maxWidth: .infinity, minHeight: 52)
         .padding(.horizontal, 5).padding(.vertical, 7)
         .background(.quinary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .allowsHitTesting(false)
     }
 
     @ViewBuilder private func item(_ key: String, _ value: String?) -> some View {
         if let value {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
                 Text(t(key)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .allowsHitTesting(false)
                 Spacer(minLength: 10)
                 Text(verbatim: value).monospacedDigit().multilineTextAlignment(.trailing)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)

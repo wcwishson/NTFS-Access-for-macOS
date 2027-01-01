@@ -28,16 +28,26 @@ struct FormatTargetRegistry {
     var partitionID: UInt64
     var wholeID: UInt64
     var dataPartitions: [String: UInt64] = [:]
+    var blockDeviceNumber: UInt32?
 
     func geometry(for path: String, mountedSources: Set<String>) throws -> DiskDeviceGeometry {
         guard let name = partition["BSD Name"] as? String, path == "/dev/" + name,
               let parent = whole["BSD Name"] as? String,
               parent.range(of: #"^disk[0-9]+$"#, options: .regularExpression) != nil,
-              let slice = number(partition["Partition ID"]), slice > 0,
-              name == "\(parent)s\(slice)", partitionID != 0, wholeID != 0, partitionID != wholeID,
+              name.range(of: #"^disk[0-9]+s[1-9][0-9]*$"#, options: .regularExpression) != nil,
+              PhysicalDriveIdentity.wholeDiskBSDName(from: name) == parent,
+              let entry = number(partition["Partition ID"]), entry > 0,
+              partitionID != 0, wholeID != 0, partitionID != wholeID,
               flag(partition["Whole"]) == false, flag(whole["Whole"]) == true,
               flag(partition["Leaf"]) == true else {
             throw AppError(message: "Unable to verify a direct, unused partition of a whole disk at \(path).")
+        }
+        // After inserting or removing a partition, the GPT slot and BSD suffix
+        // can differ. Bind the actual block node to the same IOMedia instead.
+        guard let device = blockDeviceNumber,
+              number(partition["BSD Major"]) == UInt64(device >> 24),
+              number(partition["BSD Minor"]) == UInt64(device & 0x00ff_ffff) else {
+            throw AppError(message: "The block device does not match the live partition at \(path).")
         }
         guard transport["Physical Interconnect Location"] as? String == "External",
               let bus = transport["Physical Interconnect"] as? String, !bus.isEmpty,
@@ -61,7 +71,7 @@ struct FormatTargetRegistry {
         // The partition entry changes if a device name is recycled, even on
         // the same USB attachment with exactly the same partition geometry.
         let fingerprint = [
-            "registry-\(partitionID)", parent, String(capacity), uuid ?? "",
+            "registry-\(partitionID)", parent, String(capacity), uuid ?? "", String(entry), String(device),
             partition["Content Hint"] as? String ?? "", bus
         ].joined(separator: "|")
         return DiskDeviceGeometry(
@@ -125,6 +135,12 @@ struct FormatTargetRegistry {
         }
         var result = try Self(partition: properties(media), whole: properties(disk), transport: transport,
                               partitionID: entryID(media), wholeID: entryID(disk))
+        var node = stat()
+        if result.partition["BSD Name"] as? String == name,
+           Darwin.lstat("/dev/" + name, &node) == 0,
+           node.st_mode & mode_t(S_IFMT) == mode_t(S_IFBLK) {
+            result.blockDeviceNumber = UInt32(bitPattern: node.st_rdev)
+        }
         if includeSiblings {
             var iterator: io_iterator_t = 0
             guard IORegistryEntryGetChildIterator(scheme, kIOServicePlane, &iterator) == KERN_SUCCESS else {
@@ -149,7 +165,7 @@ struct FormatTargetRegistry {
     // Use cached kernel mount records. Refreshing unrelated network volumes
     // can block an erase even when the target is entirely local.
     static func mountSources() throws -> Set<String> {
-        let unavailable = AppError(message: "Cannot verify the current mount table. Refusing to format.")
+        let unavailable = AppError(message: "Cannot verify the current mount table.")
         let count = getfsstat(nil, 0, MNT_NOWAIT)
         guard count > 0, count < 100_000 else { throw unavailable }
         var entries = Array(repeating: statfs(), count: Int(count) + 16)

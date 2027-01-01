@@ -54,10 +54,8 @@ final class DashboardMenu: NSObject, NSMenuItemValidation {
         if item.action == #selector(toggleSidebar) { item.title = model.sidebarAction }
         if item.action == #selector(rescan) { return !model.snapshot.isLoading }
         if item.action == #selector(updates) {
-            let t = model.words
-            item.title = model.availableVersion.map { t("View update") + " " + $0 }
-                ?? t(model.checking ? "Checking…" : "Check for updates")
-            return !model.checking
+            item.title = model.updateTitle
+            return !model.updates.phase.busy
         }
         return true
     }
@@ -68,12 +66,8 @@ final class DashboardMenu: NSObject, NSMenuItemValidation {
     @objc private func diskUtility() { model.openDiskUtility() }
 
     @objc private func updates() {
-        if model.availableVersion != nil {
-            model.openProject(releases: true)
-        } else {
-            settings()
-            model.checkForUpdates(manual: true)
-        }
+        if case .idle = model.updates.phase { settings() }
+        model.updateAction()
     }
 }
 

@@ -546,7 +546,7 @@ public struct ManagedVolumeState {
         )
     }
 
-    public func toDTO(driveEjectToken: String = "") -> VolumeStateDTO {
+    public func toDTO(driveEjectToken: String = "", driveEjectFailure: String = "") -> VolumeStateDTO {
         VolumeStateDTO(
             deviceIdentifier: deviceIdentifier,
             stableIdentity: stableIdentity,
@@ -558,7 +558,8 @@ public struct ManagedVolumeState {
             mode: mode,
             reason: reason,
             lastTransitionAt: lastTransitionAt,
-            driveEjectToken: driveEjectToken
+            driveEjectToken: driveEjectToken,
+            driveEjectFailure: driveEjectFailure
         )
     }
 }
@@ -641,10 +642,6 @@ public enum NTFSAccessPaths {
     public static let privilegedRuntimePath = "/Library/NTFSAccess/PrivilegedRuntime"
     public static let privilegedRuntimeExecutablePath = "\(privilegedRuntimePath)/Contents/MacOS/NTFSMenuApp"
     public static let privilegedRuntimeCLIExecutablePath = "\(privilegedRuntimePath)/Contents/MacOS/ntfsaccessctl"
-    public static let appBundledToolchainRootPath = "\(appBundlePath)/Contents/Library/NTFSAccess/toolchain"
-    public static let appBundledToolchainBinPath = "\(appBundledToolchainRootPath)/bin"
-    public static let appBundledToolchainSbinPath = "\(appBundledToolchainRootPath)/sbin"
-    public static let appBundledToolchainLibPath = "\(appBundledToolchainRootPath)/lib"
     public static let supportDirectoryPath = "/Library/Application Support/NTFSAccess"
     public static let daemonSettingsPath = "\(supportDirectoryPath)/daemon-settings.plist"
     public static let managedToolchainRootPath = "/Library/NTFSAccess/toolchain"

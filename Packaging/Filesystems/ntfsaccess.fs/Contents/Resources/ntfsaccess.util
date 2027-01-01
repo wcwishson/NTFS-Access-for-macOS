@@ -86,8 +86,6 @@ resolve_tool() {
   local binary="$1"
   local candidate=""
   local candidates=(
-    "/Applications/NTFS Access.app/Contents/Library/NTFSAccess/toolchain/bin/$binary" \
-    "/Applications/NTFS Access.app/Contents/Library/NTFSAccess/toolchain/sbin/$binary" \
     "/Library/NTFSAccess/toolchain/bin/$binary" \
     "/Library/NTFSAccess/toolchain/sbin/$binary" \
     "/System/Library/Filesystems/ntfs.fs/Contents/Resources/$binary"
@@ -136,7 +134,7 @@ resolve_control_tool() {
   local resolved=""
   local candidates=(
     "/usr/local/bin/ntfsaccessctl"
-    "/Applications/NTFS Access.app/Contents/MacOS/ntfsaccessctl"
+    "/Library/NTFSAccess/PrivilegedRuntime/Contents/MacOS/ntfsaccessctl"
   )
 
   for candidate in "${candidates[@]}"; do

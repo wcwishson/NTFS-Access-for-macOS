@@ -51,6 +51,9 @@ public final class MountdXPCService: NSObject, NSXPCListenerDelegate, NTFSAccess
         self.directClientIdentityProvider = directClientIdentityProvider
     }
 
+    // Configured before the listener starts. A missing policy rejects every connection.
+    fileprivate var clientPolicy: XPCClientCodeSigningRequirement.Policy?
+
     public func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         let identity = XPCClientIdentity(connection: connection)
         let authorization = connectionAuthorizer.authorization(for: identity)
@@ -58,6 +61,10 @@ public final class MountdXPCService: NSObject, NSXPCListenerDelegate, NTFSAccess
             Log.warning("Rejected XPC connection from \(identity.logDescription): \(authorization.reason)")
             return false
         }
+        guard let requirement = try? clientPolicy?.requirement(for: identity) else { return false }
+        // Bind the XPC peer itself to its exact role-specific hash on every message.
+        // A process path or a self-asserted bundle ID never establishes trust.
+        connection.setCodeSigningRequirement(requirement)
         connection.exportedInterface = XPCInterfaceFactory.make()
         connection.exportedObject = MountdXPCSession(
             service: self,
@@ -73,6 +80,47 @@ public final class MountdXPCService: NSObject, NSXPCListenerDelegate, NTFSAccess
 
     public func getDashboardState(_ reply: @escaping (DashboardStateDTO) -> Void) {
         reply(stateStore.currentDashboardState())
+    }
+
+    public func installSignedUpdate(_ identifier: String, version: String, approval: Data,
+                                    reply: @escaping (OperationResultDTO) -> Void) {
+        installSignedUpdate(identifier, version: version, approval: approval,
+                            client: directClientIdentityProvider(), reply: reply)
+    }
+
+    func installSignedUpdate(_ identifier: String, version: String, approval: Data,
+                             client: XPCClientIdentity, reply: @escaping (OperationResultDTO) -> Void) {
+        // This operation always requires fresh macOS approval, even for the
+        // installed GUI. The caller supplies neither a path nor a user identity.
+        guard client.uid != 0, client.uid == ConsoleUser.current().uid,
+              connectionAuthorizer.authorization(for: client).allowed,
+              let id = UUID(uuidString: identifier),
+              version.utf8.count <= 29,
+              version.range(of: #"^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$"#, options: .regularExpression) != nil,
+              UpdateAuthorization.authorized(approval) else {
+            reply(OperationResultDTO(success: false, message: "denied"))
+            return
+        }
+        let worker = Process()
+        worker.executableURL = URL(fileURLWithPath: NTFSAccessPaths.privilegedRuntimeCLIExecutablePath)
+        worker.arguments = ["apply-signed-update", String(client.uid), id.uuidString, version]
+        worker.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/var/root"]
+        worker.standardOutput = FileHandle.nullDevice
+        worker.standardError = FileHandle.nullDevice
+        do {
+            try worker.run()
+            // Keep the daemon available for the worker's fresh disk-state query.
+            let callback = UpdateReply(reply: reply)
+            DispatchQueue.global(qos: .userInitiated).async {
+                worker.waitUntilExit()
+                callback.reply(OperationResultDTO(success: worker.terminationStatus == 0,
+                                                  message: String(worker.terminationStatus)))
+            }
+        } catch { reply(OperationResultDTO(success: false, message: "failed")) }
+    }
+
+    private struct UpdateReply: @unchecked Sendable {
+        let reply: (OperationResultDTO) -> Void
     }
 
     public func scanNow(_ reply: @escaping (OperationResultDTO) -> Void) {
@@ -343,6 +391,11 @@ final class MountdXPCSession: NSObject, NTFSAccessXPCProtocol {
         self.identity = identity
     }
 
+    func installSignedUpdate(_ identifier: String, version: String, approval: Data,
+                             reply: @escaping (OperationResultDTO) -> Void) {
+        service.installSignedUpdate(identifier, version: version, approval: approval, client: identity, reply: reply)
+    }
+
     func getDashboardState(_ reply: @escaping (DashboardStateDTO) -> Void) {
         service.getDashboardState(reply)
     }
@@ -446,7 +499,7 @@ struct XPCClientIdentity: Equatable {
         self.gid = gid
         self.pid = pid
         self.executablePath = executablePath
-        self.kind = kind ?? XPCClientKind(executablePath: executablePath)
+        self.kind = kind ?? XPCClientKind(executablePath: executablePath, uid: uid)
     }
 
     init(connection: NSXPCConnection) {
@@ -621,8 +674,7 @@ public enum MountDaemonProcess {
         )
         let listener = NSXPCListener(machServiceName: XPCConstants.machServiceName)
         do {
-            let requirement = try XPCClientCodeSigningRequirement.installedRequirement()
-            listener.setConnectionCodeSigningRequirement(requirement)
+            service.clientPolicy = try XPCClientCodeSigningRequirement.installedRequirement()
         } catch {
             Log.error("Cannot establish XPC client trust: \(error.localizedDescription)")
             Darwin.exit(78)

@@ -78,17 +78,11 @@ final class DependencyCheckerTests: XCTestCase {
         XCTAssertEqual(recovered.detectedNTFSPersonalities, ["NTFS Access"])
     }
 
-    func testDefaultToolSearchPrefersAppBundledToolchainBeforeLibraryToolchain() {
+    func testEngineUsesManagedToolsWithoutADashboard() {
         let directories = DependencyChecker.toolSearchDirectories(environment: [:])
-
-        XCTAssertLessThan(
-            try XCTUnwrap(directories.firstIndex(of: NTFSAccessPaths.appBundledToolchainBinPath)),
-            try XCTUnwrap(directories.firstIndex(of: NTFSAccessPaths.managedToolchainBinPath))
-        )
-        XCTAssertLessThan(
-            try XCTUnwrap(directories.firstIndex(of: NTFSAccessPaths.appBundledToolchainSbinPath)),
-            try XCTUnwrap(directories.firstIndex(of: NTFSAccessPaths.managedToolchainSbinPath))
-        )
+        XCTAssertEqual(Array(directories.prefix(2)), [NTFSAccessPaths.managedToolchainBinPath,
+                                                      NTFSAccessPaths.managedToolchainSbinPath])
+        XCTAssertFalse(directories.contains { $0.hasPrefix("/Applications/") })
     }
 
     func testPrivilegedToolSearchIgnoresEnvironmentOverridesByDefault() {
@@ -103,7 +97,7 @@ final class DependencyCheckerTests: XCTestCase {
         XCTAssertFalse(directories.contains("/tmp/evil-bin"))
         XCTAssertFalse(directories.contains("/tmp/evil-root/bin"))
         XCTAssertFalse(directories.contains("/tmp/evil-root/sbin"))
-        XCTAssertEqual(directories.first, NTFSAccessPaths.appBundledToolchainBinPath)
+        XCTAssertEqual(directories.first, NTFSAccessPaths.managedToolchainBinPath)
     }
 
     func testToolSearchUsesEnvironmentOverridesOnlyWithExplicitUnsafeFlag() {
@@ -122,12 +116,12 @@ final class DependencyCheckerTests: XCTestCase {
         let temporaryDirectory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
 
-        let tool = temporaryDirectory.appendingPathComponent("ntfs-3g")
+        let tool = temporaryDirectory.appendingPathComponent("ntfs-test-untrusted")
         FileManager.default.createFile(atPath: tool.path, contents: Data())
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
 
         let resolution = DependencyChecker.resolveBinaryDetailed(
-            named: "ntfs-3g",
+            named: "ntfs-test-untrusted",
             includePATHLookup: false,
             fallbackDirectories: [temporaryDirectory.path],
             environment: [:],
@@ -136,7 +130,7 @@ final class DependencyCheckerTests: XCTestCase {
 
         XCTAssertNotEqual(resolution.path, tool.path)
         XCTAssertTrue(resolution.rejectionMessages.contains { message in
-            message.contains("Rejected ntfs-3g")
+            message.contains("Rejected ntfs-test-untrusted")
                 && (message.contains("owner uid") || message.contains("directory"))
         }, resolution.rejectionMessages.joined(separator: "\n"))
     }

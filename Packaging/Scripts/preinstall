@@ -227,6 +227,20 @@ launchd_disabled_state() {
 PROCESS_COMM=""
 PROCESS_START_ID=""
 
+# Only for stopping/restarting the signed-in user's dashboard. Never use
+# this predicate to authenticate or locate a privileged executable.
+is_dashboard_process() {
+  local pid="$1" actual="$2" factory="$3" uid="" home=""
+  [ "$actual" = "$factory" ] && return 0
+  local suffix="/Library/Application Support/com.ntfsaccess.menu/Dashboard/NTFS Access.app/Contents/MacOS/NTFSMenuApp"
+  [[ "$actual" == *"$suffix" ]] || return 1
+  uid="$(/bin/ps -p "$pid" -o uid=)" || return 1
+  uid="${uid//[[:space:]]/}"
+  [[ "$uid" =~ ^[1-9][0-9]*$ ]] || return 1
+  home="$(/usr/bin/perl -T -e 'my @u = getpwuid(shift); print $u[7] if @u' "$uid")" || return 1
+  [[ "$home" == /* && "$actual" = "$home$suffix" ]]
+}
+
 inspect_process() {
   local pid="$1"
   local start_before=""
@@ -310,7 +324,7 @@ wait_for_exact_processes_exit() {
       IFS=$'\t' read -r pid expected_start <<< "$process_spec"
       if inspect_process "$pid"; then
         [ "$PROCESS_START_ID" = "$expected_start" ] \
-          && [ "$PROCESS_COMM" = "$expected_executable" ] && live=1
+          && is_dashboard_process "$pid" "$PROCESS_COMM" "$expected_executable" && live=1
       else
         status=$?
         [ "$status" -eq 2 ] || return 1
@@ -340,7 +354,7 @@ stop_existing_menu_app() {
     pid="${pid//[[:space:]]/}"
     [[ "$pid" =~ ^[0-9]+$ ]] || continue
     if inspect_process "$pid"; then
-      [ "$PROCESS_COMM" = "$LEGACY_EXECUTABLE" ] && menu_pids+=("$pid")
+      is_dashboard_process "$pid" "$PROCESS_COMM" "$LEGACY_EXECUTABLE" && menu_pids+=("$pid")
     else
       status=$?
       [ "$status" -eq 2 ] || return "$status"
@@ -350,7 +364,7 @@ stop_existing_menu_app() {
   if [ "${#menu_pids[@]}" -gt 0 ]; then
     for pid in "${menu_pids[@]}"; do
       if inspect_process "$pid"; then
-        [ "$PROCESS_COMM" = "$LEGACY_EXECUTABLE" ] \
+        is_dashboard_process "$pid" "$PROCESS_COMM" "$LEGACY_EXECUTABLE" \
           && verified_processes+=("$pid"$'\t'"$PROCESS_START_ID")
       else
         status=$?
@@ -564,7 +578,11 @@ validate_managed_snapshot_tree() {
 
 validate_runtime_bundle() {
   local root="$1"
-  validate_managed_snapshot_tree "$root" runtime
+  validate_managed_snapshot_tree "$root" runtime || return 1
+  case "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$root/Contents/Info.plist")" in
+    com.ntfsaccess.menu|com.ntfsaccess.mountd) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 normalize_runtime_bundle() {
@@ -841,6 +859,33 @@ apply_launchd_disabled_state() {
   fi
 }
 
+# Older installers left the journal behind even after completing rollback.
+# Recognize that case only if the original service and every saved file
+# still match. Do not restart a restored daemon during another upgrade.
+matches_restored_install() {
+  local index source destination uid
+  [ -f "$ROLLBACK_SERVICE_MARKER" ] && [ -f "$ROLLBACK_AGENT_MARKER" ] || return 1
+  uid="$(<"$ROLLBACK_AGENT_MARKER")"
+  [[ "$uid" =~ ^[1-9][0-9]*$ ]] || return 1
+  launchctl_service_state "gui/$uid/com.ntfsaccess.menu" || return 1
+  [[ "$LAUNCHCTL_OUTPUT" == *"program = $LEGACY_EXECUTABLE"$'\n'* ]] || return 1
+  launchctl_service_state system/com.ntfsaccess.mountd || return 1
+  [[ "$LAUNCHCTL_OUTPUT" == *"program = $PROTECTED_EXECUTABLE"$'\n'* ]] || return 1
+  wait_for_service_running "$PROTECTED_EXECUTABLE" || return 1
+  # Use the exact same payload list as the restore loop below.
+  for index in "${!sources[@]}"; do
+    source="${sources[$index]}"
+    destination="${destinations[$index]}"
+    if [ "${kinds[$index]}" = file ]; then
+      validate_managed_snapshot_file "$destination" "${modes[$index]}" || return 1
+      /usr/bin/cmp -s "$source" "$destination" || return 1
+    else
+      validate_managed_snapshot_tree "$destination" "${kinds[$index]}" || return 1
+      /usr/bin/diff -qr "$source" "$destination" >/dev/null || return 1
+    fi
+  done
+}
+
 restore_interrupted_upgrade_transaction() {
   local state=""
   local previous_uid=""
@@ -891,6 +936,22 @@ restore_interrupted_upgrade_transaction() {
     echo "Error: interrupted upgrade has no valid rollback snapshot." >&2
     return 1
   }
+  if matches_restored_install; then
+    remove_upgrade_transaction || return 1
+    remove_managed_rollback_snapshot || return 1
+    echo "Verified that the previous installation was already restored."
+    return 0
+  fi
+  if [ -e "$ROLLBACK_AGENT_MARKER" ]; then
+    previous_uid="$(<"$ROLLBACK_AGENT_MARKER")"
+    [[ "$previous_uid" =~ ^[1-9][0-9]*$ ]] || return 1
+    # Terminating the GUI leaves its job registered even with no active PID.
+    if launchctl_service_state "gui/$previous_uid/com.ntfsaccess.menu"; then
+      /bin/launchctl bootout "gui/$previous_uid/com.ntfsaccess.menu" || return 1
+    else
+      [ "$?" -eq 1 ] || return 1
+    fi
+  fi
   bootout_mount_service "$DAEMON_PLIST" || return 1
   stop_existing_menu_app || return 1
 
@@ -1084,7 +1145,7 @@ prepare_upgrade_rollback() {
       }
       running_executable="$(/bin/ps -p "$agent_pid" -o comm= 2>/dev/null)" || running_executable=""
       running_executable="${running_executable#"${running_executable%%[![:space:]]*}"}"
-      [ "$running_executable" = "$LEGACY_EXECUTABLE" ] || {
+      is_dashboard_process "$agent_pid" "$running_executable" "$LEGACY_EXECUTABLE" || {
         echo "Error: running menu agent does not match the installed application." >&2
         return 1
       }

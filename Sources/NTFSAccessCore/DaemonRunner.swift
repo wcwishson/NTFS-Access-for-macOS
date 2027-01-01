@@ -160,6 +160,9 @@ public final class DaemonRunner: @unchecked Sendable {
                          progress: .repairing, target: stableIdentity, prepare: {}) {
                 let result = orchestrator.ejectDrive(stableIdentity: stableIdentity, token: token)
                 outcome = result.outcome
+                if outcome != .rejected {
+                    stateStore.recordDriveEjectResult(token: token, failure: outcome == .failed ? result.state.lastError : nil)
+                }
                 return result.state
             }
             // macOS may detach idle siblings before a busy partition refuses.

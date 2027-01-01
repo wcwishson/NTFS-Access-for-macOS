@@ -38,6 +38,15 @@ public final class DaemonStateStore {
         )
     }
 
+    // Disk-change scans report volume health. They cannot confirm or clear a
+    // failed physical eject. Keep that result scoped to this exact attachment.
+    var resolveEjectTarget: (String, String) -> DriveEjectTarget? = DriveEjectTarget.resolve
+    private var driveEjectFailures: [String: String] = [:]
+
+    func recordDriveEjectResult(token: String, failure: String?) {
+        queue.sync { driveEjectFailures[token] = failure }
+    }
+
     public func update(from result: ReconcileResult) {
         queue.sync {
             let previousServiceState = serviceState
@@ -46,32 +55,38 @@ public final class DaemonStateStore {
             let currentOperation = serviceState.operation
             let currentOperationStartedAt = serviceState.operationStartedAt
             let currentOperationMessage = serviceState.operationMessage
+            var map: [String: VolumeStateDTO] = [:]
+            var activeTokens = Set<String>()
+            for volume in result.volumes {
+                let target = volume.isExternal && !volume.parentWholeDisk.isEmpty
+                    ? resolveEjectTarget(volume.deviceIdentifier, volume.parentWholeDisk) : nil
+                if let target { activeTokens.insert(target.token) }
+                let token = target?.token ?? ""
+                map[volume.stableIdentity] = volume.toDTO(
+                    driveEjectToken: token, driveEjectFailure: driveEjectFailures[token] ?? "")
+            }
+            driveEjectFailures = driveEjectFailures.filter { activeTokens.contains($0.key) }
             var nextServiceState = result.serviceState(
                 notificationsEnabled: notificationsEnabled,
                 durabilityMode: durabilityMode
             )
-            if currentOperation != .idle {
+            if currentOperation != .idle || !driveEjectFailures.isEmpty {
+                let driveWarning = !driveEjectFailures.isEmpty &&
+                    (nextServiceState.health == .healthy || driveEjectFailures.values.contains(nextServiceState.lastError))
                 nextServiceState = ServiceStateDTO(
-                    health: nextServiceState.health,
+                    health: driveWarning ? .warning : nextServiceState.health,
                     managedVolumeCount: nextServiceState.managedVolumeCount,
                     degradedVolumeCount: nextServiceState.degradedVolumeCount,
                     lastError: nextServiceState.lastError,
                     updatedAt: nextServiceState.updatedAt,
                     notificationsEnabled: nextServiceState.notificationsEnabled,
                     durabilityModeRawValue: nextServiceState.durabilityModeRawValue,
-                    warningCount: nextServiceState.warningCount,
-                    lastWarning: nextServiceState.lastWarning,
+                    warningCount: nextServiceState.warningCount + driveEjectFailures.count,
+                    lastWarning: driveEjectFailures.values.sorted().first ?? nextServiceState.lastWarning,
                     operation: currentOperation,
                     operationStartedAt: currentOperationStartedAt,
                     operationMessage: currentOperationMessage
                 )
-            }
-
-            var map: [String: VolumeStateDTO] = [:]
-            for volume in result.volumes {
-                let target = volume.isExternal && !volume.parentWholeDisk.isEmpty
-                    ? DriveEjectTarget.resolve(volume.deviceIdentifier, volume.parentWholeDisk) : nil
-                map[volume.stableIdentity] = volume.toDTO(driveEjectToken: target?.token ?? "")
             }
 
             guard !(equivalentServiceState(previousServiceState, to: nextServiceState)
@@ -115,6 +130,7 @@ public final class DaemonStateStore {
                   left.parentWholeDisk == right.parentWholeDisk,
                   left.parentWholeDiskName == right.parentWholeDiskName,
                   left.driveEjectToken == right.driveEjectToken,
+                  left.driveEjectFailure == right.driveEjectFailure,
                   left.volumeName == right.volumeName,
                   left.mountPoint == right.mountPoint,
                   left.isExternal == right.isExternal,

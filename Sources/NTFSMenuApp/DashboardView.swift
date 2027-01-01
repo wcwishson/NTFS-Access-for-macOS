@@ -6,6 +6,7 @@ import NTFSAccessCore
 
 struct DashboardView: View {
     @ObservedObject var model: DriveDashboard
+    @State private var collapsedPartitions: Set<String> = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var t: DashboardStrings { model.words }
 
@@ -36,6 +37,15 @@ struct DashboardView: View {
             .navigationTitle("NTFS Access")
             .navigationSubtitle(subtitle)
             .toolbar {
+                if model.columnVisibility == .detailOnly, model.updates.phase != .idle {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button { model.updateAction() } label: {
+                            Label(model.updateTitle, systemImage: "arrow.up.circle.fill")
+                        }
+                        .disabled(model.updates.phase.busy)
+                        .help(model.updates.status.map { t($0) } ?? model.updateTitle)
+                    }
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button { model.rescan() } label: {
                         Label {
@@ -96,8 +106,14 @@ struct DashboardView: View {
         if let incoming = model.arrivals.first { return t(incoming.status) }
         let rows = model.snapshot.rows
         if let activity = rows.first(where: { $0.activity != nil })?.activity { return t(activity.rawValue) }
+        if rows.contains(where: { $0.driveIssue != nil }) { return t("Drive not ejected. Keep it connected.") }
         if model.snapshot.isLoading { return t("Scanning") }
-        if !rows.isEmpty { text += "  ·  \(t("Mounted")) \(rows.filter { !$0.mountPoint.isEmpty }.count)/\(rows.count)" }
+        if let group = model.selection, let layout = model.layout(group) {
+            text += "  ·  " + t("Mounted volumes") + " \(layout.mountedCount)/\(layout.volumeCount)"
+        } else if !rows.isEmpty {
+            let managed = model.selection?.rows ?? rows
+            text += "  ·  NTFS " + t("Mounted volumes") + " \(managed.filter { !$0.mountPoint.isEmpty }.count)/\(managed.count)"
+        }
         return text
     }
 
@@ -128,8 +144,14 @@ struct DashboardView: View {
                 ForEach(model.groups) { group in
                     let drive = DashboardSelection(disk: group.id, volume: nil)
                     Label {
-                        Text(verbatim: group.first.driveDisplayName)
-                            .fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                        HStack {
+                            Text(verbatim: group.first.driveDisplayName)
+                                .fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                            if group.rows.contains(where: { $0.driveIssue != nil }) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .accessibilityLabel(t("Drive not ejected. Keep it connected."))
+                            }
+                        }
                     } icon: {
                         sidebarIcon("externaldrive.fill", tint: .orange, selection: drive)
                     }
@@ -139,9 +161,20 @@ struct DashboardView: View {
                     .accessibilityIdentifier("drive-\(group.id)")
                     .help(model.tips ? group.first.driveGroupTitle : "")
 
-                    ForEach(group.rows) { row in
-                        let volume = DashboardSelection(disk: group.id, volume: row.id)
-                        volumeSource(row, selection: volume).tag(volume)
+                    if let layout = model.layout(group) {
+                        ForEach(layout.partitions) { partition in
+                            if let row = group.rows.first(where: { $0.deviceIdentifier == partition.device }) {
+                                let volume = DashboardSelection(disk: group.id, volume: row.id)
+                                volumeSource(row, selection: volume).tag(volume)
+                            } else {
+                                siblingSource(group, partition)
+                            }
+                        }
+                    } else {
+                        ForEach(group.rows) { row in
+                            let volume = DashboardSelection(disk: group.id, volume: row.id)
+                            volumeSource(row, selection: volume).tag(volume)
+                        }
                     }
                 }
             }
@@ -149,14 +182,10 @@ struct DashboardView: View {
         .listStyle(.sidebar)
         .safeAreaInset(edge: .bottom, alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 9) {
-                if let version = model.availableVersion {
-                    Button { model.openProject(releases: true) } label: {
-                        Label(t("View update") + " " + version, systemImage: "arrow.down.circle")
-                    }.buttonStyle(.link)
-                }
+                UpdateIndicator(model: model)
                 HStack(spacing: 7) {
                     Circle().fill(healthColor).frame(width: 7, height: 7)
-                    Text(verbatim: "NTFS Access " + ReleaseCheck.current)
+                    Text(verbatim: "NTFS Access Full " + ReleaseCheck.current)
                         .font(.caption).foregroundStyle(.secondary)
                 }.help(model.snapshot.serviceMessage.isEmpty ? subtitle : model.snapshot.serviceMessage)
             }.padding(.horizontal, 18).padding(.vertical, 15)
@@ -182,10 +211,65 @@ struct DashboardView: View {
         }
     }
 
+    @ViewBuilder
+    private func siblingSource(_ group: DriveGroup, _ partition: DriveLayout.Partition) -> some View {
+        let key = (group.attachmentToken ?? "") + "/" + partition.device
+        let expanded = !collapsedPartitions.contains(key)
+        Button {
+            if expanded {
+                if model.selectedDisk == group.id, let selected = model.sidebarSelection?.sibling,
+                   partition.volumes.contains(where: { $0.device == selected }) {
+                    model.select(group)
+                }
+                collapsedPartitions.insert(key)
+            } else {
+                collapsedPartitions.remove(key)
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: expanded ? "chevron.down" : "chevron.forward")
+                    .font(.caption.weight(.semibold)).frame(width: 12)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(partition.title(t)).fontWeight(.medium).lineLimit(1).minimumScaleFactor(0.78)
+                    Text(t("Not managed")).font(.caption)
+                }
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.secondary).padding(.leading, 14)
+            .frame(minHeight: 36).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(partition.volumes.isEmpty)
+        .accessibilityIdentifier("partition-" + partition.device)
+        .help(partition.device + " · " + t("Not managed by NTFS Access"))
+        if expanded {
+            ForEach(partition.volumes) { volume in
+                let selection = DashboardSelection(disk: group.id, volume: nil, sibling: volume.device)
+                HStack(spacing: 7) {
+                    Image(systemName: volume.symbol).frame(width: 15)
+                    Text(verbatim: volume.name).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    if volume.mounted { Circle().fill(.green).frame(width: 6, height: 6) }
+                }
+                .foregroundStyle(model.sidebarSelection == selection ? .primary : .secondary)
+                .padding(.leading, 32).frame(minHeight: 24)
+                .contentShape(Rectangle()).tag(selection)
+                .accessibilityIdentifier("sibling-" + volume.device)
+                .accessibilityValue(t(volume.statusTitle) + " · " + t("Not managed"))
+                .help(volume.name + " · " + t(volume.statusTitle))
+            }
+        }
+    }
+
     private func volumeSource(_ row: VolumeStatusRow, selection: DashboardSelection) -> some View {
         HStack(spacing: 5) {
             Label {
-                Text(verbatim: row.displayName).lineLimit(1).truncationMode(.middle)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: row.displayName).lineLimit(1).truncationMode(.middle)
+                    if !row.driveEjectToken.isEmpty {
+                        Text("NTFS · " + t(row.modeLabel)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
             } icon: {
                 sidebarIcon(row.mountPoint.isEmpty ? "internaldrive" : "internaldrive.fill",
                             tint: row.mountPoint.isEmpty ? .secondary : .accentColor, selection: selection)
@@ -193,7 +277,7 @@ struct DashboardView: View {
             Spacer(minLength: 0)
             if row.activity != nil {
                 ProgressView().controlSize(.small).accessibilityLabel(t(row.modeLabel))
-            } else if !row.mountPoint.isEmpty {
+            } else if !row.mountPoint.isEmpty && row.driveEjectToken.isEmpty {
                 Button { model.actions.toggleMount(row: row) } label: {
                     Image(systemName: "eject.fill").font(.system(size: 11, weight: .medium))
                         .frame(width: 23, height: 23).contentShape(Rectangle())
@@ -223,6 +307,7 @@ struct DashboardView: View {
 }
 
 struct DashboardSettings: View {
+    private static let engineVersion = DashboardInstallation.engineVersion
     @ObservedObject var model: DriveDashboard
     private var t: DashboardStrings { model.words }
     @State private var preview: String?
@@ -258,7 +343,12 @@ struct DashboardSettings: View {
         HStack {
             Text(t("Settings")).font(.headline)
             Spacer()
-            Text(verbatim: "NTFS Access " + ReleaseCheck.current).foregroundStyle(.secondary)
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(verbatim: t("Dashboard") + " " + ReleaseCheck.current)
+                if let engine = Self.engineVersion {
+                    Text(verbatim: t("Engine") + " " + engine).font(.caption)
+                }
+            }.foregroundStyle(.secondary)
         }
         setting("Start with this Mac", isOn: Binding(get: { model.launch.startWithMacEnabled },
             set: { model.setLaunch(minimized: false, enabled: $0) }))
@@ -280,19 +370,15 @@ struct DashboardSettings: View {
             Text(t("Language")).frame(width: 118, alignment: .leading)
         }
         Divider()
-        setting("Check GitHub weekly", isOn: $model.automaticUpdates)
-        ViewThatFits(in: .horizontal) {
-            HStack { updateButtons }.fixedSize()
-            VStack(alignment: .leading) { updateButtons }
-        }
-        if let status = model.checkStatus, !model.checking {
-            Text(t(status)).font(.caption).foregroundStyle(.secondary)
-        }
+        setting("Download updates automatically", isOn: $model.automaticUpdates)
+        Text(t("Checks GitHub weekly. You choose when to restart."))
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        UpdateIndicator(model: model, settings: true)
         Divider()
         Button { preview = model.problemReport.text; copied = false } label: {
             Label(t("Problem report"), systemImage: "doc.text")
         }.buttonStyle(.link)
-        Button { model.openProject(releases: false) } label: {
+        Button { model.openProject() } label: {
             Label(t("Like the app? Star on GitHub"), systemImage: "star")
                 .fixedSize(horizontal: false, vertical: true)
                 .multilineTextAlignment(.leading)
@@ -305,13 +391,60 @@ struct DashboardSettings: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }.controlSize(.small)
     }
+}
 
-    @ViewBuilder private var updateButtons: some View {
-        Button(t(model.checking ? "Checking…" : "Check for updates")) { model.checkForUpdates(manual: true) }
-            .disabled(model.checking)
-        if let version = model.availableVersion {
-            Button(t("View update") + " " + version) { model.openProject(releases: true) }
+private struct UpdateIndicator: View {
+    @ObservedObject var model: DriveDashboard
+    var settings = false
+    @State private var component: String?
+    private var t: DashboardStrings { model.words }
+
+    @ViewBuilder var body: some View {
+        let updater = model.updates
+        switch updater.phase {
+        case .checking, .installing:
+            HStack(spacing: 7) {
+                ProgressView().controlSize(.small)
+                Text(verbatim: model.updateTitle).font(.callout)
+            }
+        case let .downloading(percent):
+            VStack(alignment: .leading, spacing: 6) {
+                Text(verbatim: model.updateTitle).font(.caption).monospacedDigit()
+                ProgressView(value: Double(percent), total: 100).controlSize(.small)
+            }
+        case let .ready(version):
+            Button(action: model.updateAction) {
+                HStack(spacing: 7) {
+                    Image(systemName: "arrow.up.circle.fill").font(.title3)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(t("Update & Restart")).font(.callout.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(verbatim: "NTFS Access " + version).font(.caption)
+                    }
+                    .multilineTextAlignment(.leading)
+                    .padding(.vertical, 4)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.borderedProminent).controlSize(.regular)
+            .accessibilityLabel(model.updateTitle).accessibilityIdentifier("update-and-restart")
+            .task(id: version) {
+                component = nil
+                if let update = await SignedUpdate.cached(), update.version == version { component = update.component }
+            }
+            if let component {
+                Text(t(component == "dashboard" ? "Dashboard only. Drives stay connected." : "Engine update. Eject NTFS volumes first."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        case .retry:
+            Button(action: model.updateAction) { Label(t("Retry download"), systemImage: "arrow.clockwise") }
                 .buttonStyle(.link)
+        case .idle:
+            if settings { Button(t("Check for updates"), action: model.updateAction) }
+        }
+        if let message = updater.status, !updater.phase.busy, settings || updater.phase != .idle {
+            Text(t(message)).font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

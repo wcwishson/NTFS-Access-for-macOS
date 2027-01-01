@@ -498,7 +498,7 @@ final class FilesystemBundleScriptTests: XCTestCase {
         XCTAssertFalse(source.contains("/opt/homebrew/bin/$binary"))
         XCTAssertFalse(source.contains("/usr/local/bin/$binary"))
         XCTAssertLessThan(
-            try XCTUnwrap(source.range(of: "\"/Applications/NTFS Access.app/Contents/Library/NTFSAccess/toolchain/bin/$binary\"")?.lowerBound),
+            try XCTUnwrap(source.range(of: "\"/Library/NTFSAccess/toolchain/bin/$binary\"")?.lowerBound),
             try XCTUnwrap(source.range(of: "NTFSACCESS_TOOLCHAIN_BIN")?.lowerBound)
         )
     }

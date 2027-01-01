@@ -231,6 +231,18 @@ public final class XPCClient {
         }
     }
 
+    package func installSignedUpdate(_ identifier: UUID, version: String, approval: Data) throws -> OperationResultDTO {
+        try sync(timeout: 180) { completion in
+            guard let proxy = proxy(completion: completion) else {
+                completion(.failure(XPCClientError.proxyUnavailable))
+                return
+            }
+            proxy.installSignedUpdate(identifier.uuidString, version: version, approval: approval) {
+                completion(.success($0))
+            }
+        }
+    }
+
     private func sync<T>(timeout: TimeInterval, _ invoke: (@escaping (Result<T, Error>) -> Void) -> Void) throws -> T {
         let semaphore = DispatchSemaphore(value: 0)
         var output: Result<T, Error> = .failure(XPCClientError.timeout)

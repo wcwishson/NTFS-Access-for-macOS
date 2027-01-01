@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import NTFSAccessCore
+import NTFSAccessShared
 import Security
 
 enum XPCClientKind: String, Equatable {
@@ -8,17 +9,20 @@ enum XPCClientKind: String, Equatable {
     case commandLine
     case unknown
 
-    init(executablePath: String?) {
+    init(executablePath: String?, uid: uid_t = 0) {
         switch executablePath {
-        case "/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp",
-             NTFSAccessPaths.privilegedRuntimeExecutablePath:
+        case "/Applications/NTFS Access.app/Contents/MacOS/NTFSMenuApp":
             self = .menuApp
-        case "/Applications/NTFS Access.app/Contents/MacOS/ntfsaccessctl",
-             NTFSAccessPaths.privilegedRuntimeCLIExecutablePath,
+        case NTFSAccessPaths.privilegedRuntimeCLIExecutablePath,
              "/usr/local/bin/ntfsaccessctl":
             self = .commandLine
         default:
-            self = .unknown
+            if let path = executablePath, let directory = DashboardRelease.directory(for: uid),
+               path == directory.appendingPathComponent(DashboardRelease.binary).path {
+                self = .menuApp
+            } else {
+                self = .unknown
+            }
         }
     }
 
@@ -58,14 +62,53 @@ enum XPCClientTrustError: LocalizedError {
 
 enum XPCClientCodeSigningRequirement {
     private static let protectedRuntimeRoot = NTFSAccessPaths.privilegedRuntimePath
-    private static let protectedMenuExecutable = NTFSAccessPaths.privilegedRuntimeExecutablePath
     private static let protectedCLIExecutable = NTFSAccessPaths.privilegedRuntimeCLIExecutablePath
 
-    static func installedRequirement() throws -> String {
-        try requirement(cdHashes: [
-            authenticatedCDHash(at: protectedMenuExecutable),
-            authenticatedCDHash(at: protectedCLIExecutable)
-        ])
+    struct Policy {
+        let cli: String
+        let dashboard: Data?
+        let engine: String
+        let minimum: String
+
+        func requirement(for client: XPCClientIdentity,
+                         ticket: (uid_t) -> DashboardRelease? = DashboardRelease.active) throws -> String {
+            switch client.kind {
+            case .commandLine:
+                return cli
+            case .menuApp:
+                guard let dashboard, client.uid != 0 else { throw XPCClientTrustError.invalidCDHash }
+                if client.executablePath == NTFSAccessPaths.appBundlePath + "/Contents/MacOS/NTFSMenuApp" {
+                    return try XPCClientCodeSigningRequirement.requirement(cdHashes: [dashboard])
+                }
+                guard let path = DashboardRelease.directory(for: client.uid),
+                      client.executablePath == path.appendingPathComponent(DashboardRelease.binary).path,
+                      let release = ticket(client.uid), release.supports(engine: engine, minimum: minimum)
+                else { throw XPCClientTrustError.invalidCDHash }
+                return try XPCClientCodeSigningRequirement.requirement(cdHashes: [release.cdhash])
+            case .unknown:
+                throw XPCClientTrustError.invalidCDHash
+            }
+        }
+    }
+
+    static func installedRequirement() throws -> Policy {
+        // The root-owned engine seal includes the factory dashboard hash.
+        // Light has no dashboard pin, so even a genuine UI cannot connect.
+        let path = protectedRuntimeRoot + "/Contents/Info.plist"
+        try validateProtectedPath(path)
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let id = info["NTFSAccessEngineID"] as? String, DashboardRelease.validDigest(id),
+              let version = info["CFBundleShortVersionString"] as? String,
+              DashboardRelease.versionNumbers(version) != nil,
+              let edition = info["NTFSAccessEdition"] as? String, ["Full", "Light"].contains(edition)
+        else { throw XPCClientTrustError.invalidCDHash }
+        let hash = info["NTFSAccessDashboardHash"] as? Data
+        guard edition == "Full" ? hash?.count == 20 : hash == nil else {
+            throw XPCClientTrustError.invalidCDHash
+        }
+        return try Policy(cli: requirement(cdHashes: [authenticatedCDHash(at: protectedCLIExecutable)]),
+                          dashboard: hash, engine: id, minimum: version)
     }
 
     static func requirement(cdHashes: [Data]) throws -> String {

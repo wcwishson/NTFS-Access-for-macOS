@@ -23,7 +23,8 @@ CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 HELPERS_DIR="$CONTENTS_DIR/Helpers"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
-TOOLCHAIN_DIR="$CONTENTS_DIR/Library/NTFSAccess/toolchain"
+RUNTIME="$ROOT_DIR/dist/PrivilegedRuntime"
+TOOLCHAIN_DIR="$ROOT_DIR/dist/toolchain"
 TOOLCHAIN_BIN_DIR="$TOOLCHAIN_DIR/bin"
 TOOLCHAIN_SBIN_DIR="$TOOLCHAIN_DIR/sbin"
 TOOLCHAIN_LIB_DIR="$TOOLCHAIN_DIR/lib"
@@ -524,7 +525,8 @@ main() {
 resolve_codesign_identity
 "$ROOT_DIR/scripts/build.sh"
 
-/bin/rm -rf "$APP_DIR"
+/bin/rm -rf "$APP_DIR" "$RUNTIME" "$TOOLCHAIN_DIR"
+/bin/mkdir -p "$RUNTIME/Contents/MacOS"
 /bin/mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$HELPERS_DIR" "$TOOLCHAIN_BIN_DIR" "$TOOLCHAIN_SBIN_DIR" "$TOOLCHAIN_LIB_DIR" "$TOOLCHAIN_LICENSE_DIR"
 
 if [[ "$SOURCE_TOOLCHAIN_IS_EXPLICIT" -eq 1 ]]; then
@@ -540,9 +542,18 @@ if binary_contains_literal "$MACOS_DIR/NTFSMenuApp" '/Users/'; then
   echo "Refusing to package NTFSMenuApp with an embedded local build path." >&2
   exit 1
 fi
-/usr/bin/ditto --noextattr --noqtn "$ROOT_DIR/.build/release/ntfsaccessctl" "$MACOS_DIR/ntfsaccessctl"
-/usr/bin/ditto --noextattr --noqtn "$ROOT_DIR/.build/release/newfs_ntfsaccess" "$MACOS_DIR/newfs_ntfsaccess"
-/bin/chmod 755 "$MACOS_DIR/ntfsaccessctl" "$MACOS_DIR/newfs_ntfsaccess"
+# The protected binary keeps its historical filename for the filesystem wrapper,
+# privacy attribution and in-flight installer rollback. Its Swift target is mountd.
+for binary in mountd ntfsaccessctl newfs_ntfsaccess; do
+  target="$RUNTIME/Contents/MacOS/$binary"
+  if [[ "$binary" == mountd ]]; then target="$RUNTIME/Contents/MacOS/NTFSMenuApp"; fi
+  /usr/bin/install -m 755 "$ROOT_DIR/.build/release/$binary" "$target"
+  require_arm64_macho "$target"
+  if binary_contains_literal "$target" '/Users/'; then
+    echo "Local build path in $binary." >&2
+    exit 1
+  fi
+done
 
 /usr/bin/ditto --noextattr --noqtn "$ROOT_DIR/Sources/NTFSMenuApp/Resources/MenuBarIdle.pdf" "$RESOURCES_DIR/MenuBarIdle.pdf"
 /usr/bin/ditto --noextattr --noqtn "$ROOT_DIR/Sources/NTFSMenuApp/Resources/MenuBarDegraded.pdf" "$RESOURCES_DIR/MenuBarDegraded.pdf"
@@ -600,9 +611,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>com.ntfsaccess.menu</string>
   <key>CFBundleVersion</key>
-  <string>1.0.5</string>
+  <string>1.0.6</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.5</string>
+  <string>1.0.6</string>
   <key>CFBundleExecutable</key>
   <string>NTFSMenuApp</string>
   <key>CFBundleIconFile</key>
@@ -652,14 +663,38 @@ done
   exit 1
 }
 
-codesign_hardened_file "$MACOS_DIR/ntfsaccessctl"
-codesign_hardened_file "$MACOS_DIR/newfs_ntfsaccess"
+# Exclude only the dashboard target. Any change to the service, shared code,
+# CLI, runtime policy or installer must use a full, authorized package.
+engine_id="$(
+  { /usr/bin/find Sources Packaging -type f ! -path 'Sources/NTFSMenuApp/*' ! -name '.DS_Store' ! -name '._*'
+    printf '%s\n' Package.swift scripts/build.sh scripts/package_app.sh scripts/package_pkg.sh
+  } | /usr/bin/sort | while IFS= read -r file; do /usr/bin/shasum -a 256 "$file"; done |
+    /usr/bin/shasum -a 256 | /usr/bin/awk '{print $1}'
+)"
+[[ "$engine_id" =~ ^[0-9a-f]{64}$ ]] || exit 1
+/usr/bin/plutil -insert NTFSAccessEngineID -string "$engine_id" "$CONTENTS_DIR/Info.plist"
+version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$CONTENTS_DIR/Info.plist")"
+version="${NTFSACCESS_DASHBOARD_VERSION:-$version}"
+[[ "$version" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ ]] || exit 1
+for field in CFBundleVersion CFBundleShortVersionString; do
+  /usr/bin/plutil -replace "$field" -string "$version" "$CONTENTS_DIR/Info.plist"
+done
 require_arm64_macho "$MACOS_DIR/NTFSMenuApp"
-require_arm64_macho "$MACOS_DIR/ntfsaccessctl"
-require_arm64_macho "$MACOS_DIR/newfs_ntfsaccess"
 codesign_hardened_file "$APP_DIR"
 /usr/bin/codesign --verify --deep --strict "$APP_DIR"
-
+dashboard_hash="$(/usr/bin/codesign -dvvv "$APP_DIR" 2>&1 | /usr/bin/awk -F= '$1=="CDHash" {print $2}' | /usr/bin/xxd -r -p | /usr/bin/base64)"
+[[ -n "$dashboard_hash" ]] || exit 1
+/bin/cp "$CONTENTS_DIR/Info.plist" "$RUNTIME/Contents/Info.plist"
+# PackageKit resolves upgrade-bundle entries by identifier. Reusing the
+# dashboard's ID merges one of the two trees with the legacy installation.
+/usr/bin/plutil -replace CFBundleIdentifier -string com.ntfsaccess.mountd "$RUNTIME/Contents/Info.plist"
+/usr/bin/plutil -remove CFBundleIconFile "$RUNTIME/Contents/Info.plist"
+/usr/bin/plutil -insert NTFSAccessEdition -string Full "$RUNTIME/Contents/Info.plist"
+/usr/bin/plutil -insert NTFSAccessDashboardHash -data "$dashboard_hash" "$RUNTIME/Contents/Info.plist"
+codesign_hardened_file "$RUNTIME/Contents/MacOS/ntfsaccessctl"
+codesign_hardened_file "$RUNTIME/Contents/MacOS/newfs_ntfsaccess"
+codesign_hardened_file "$RUNTIME"
+/usr/bin/codesign --verify --deep --strict "$RUNTIME"
 echo "Packaged app: $APP_DIR"
 }
 

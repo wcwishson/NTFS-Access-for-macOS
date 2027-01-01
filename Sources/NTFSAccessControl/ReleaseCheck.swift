@@ -6,7 +6,10 @@ package struct ReleaseCheck: Equatable, Sendable, Codable {
     package static let releases = repository.appendingPathComponent("releases/latest")
     static let endpoint = URL(string: "https://api.github.com/repos/wcwishson/NTFS-Access-for-macOS/releases/latest")!
     package static var current: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.5"
+        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            return version
+        }
+        return DashboardInstallation.installedVersion ?? "1.0.6"
     }
 
     package let installed: String
@@ -20,7 +23,7 @@ package struct ReleaseCheck: Equatable, Sendable, Codable {
         let prerelease: Bool
     }
 
-    private static func version(_ text: String) throws -> [Int] {
+    static func version(_ text: String) throws -> [Int] {
         let parts = text.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3, parts.allSatisfy({ part in
             (1...9).contains(part.count) && part.allSatisfy { $0.isASCII && $0.isNumber }

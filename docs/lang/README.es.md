@@ -6,11 +6,15 @@ Conecta a tu Mac un disco NTFS que uses en Windows y ábrelo en el **Finder**. E
 
 [English](../../README.md) · [العربية](README.ar.md) · [中文](README.zh.md) · [Français](README.fr.md) · [Русский](README.ru.md) · Español
 
-**Novedades de la versión 1.0.5** · Al volver a conectar un disco, lo verás en la barra lateral mientras macOS lo prepara. Si dejaste el cable conectado, el botón **Montar** te permite volver a usar antes un volumen NTFS expulsado.
+**En la versión 1.0.6 puedes elegir una de dos ediciones.**
 
 ![El volumen Projects del disco de ejemplo Portable SSD está listo para leer y escribir](../images/window-es.png)
 
-Elige **`NTFSAccess-installer.pkg`**. Si ya tienes [macFUSE](https://macfuse.github.io/) y funciona, puedes conservarlo.
+**Light** · [`NTFSAccess-Light-installer.pkg`](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/latest/download/NTFSAccess-Light-installer.pkg) · Lectura y escritura en el Finder sin panel, icono de menú ni comprobaciones automáticas.
+
+**Full** · [`NTFSAccess-installer.pkg`](https://github.com/wcwishson/NTFS-Access-for-macOS/releases/latest/download/NTFSAccess-installer.pkg) · Añade el panel, la barra de menús, información del disco y actualizaciones automáticas.
+
+Ambas requieren [macFUSE](https://macfuse.github.io/) e incluyen el formato en Utilidad de Discos y los controles por terminal. Al pasar a Light se eliminan la app de gestión y su inicio automático.
 
 ¿Quieres usar un disco de Mac en Windows? Prueba [APFS Access for Windows](https://github.com/wcwishson/APFS-Access-For-Windows).
 
@@ -18,10 +22,10 @@ Elige **`NTFSAccess-installer.pkg`**. Si ya tienes [macFUSE](https://macfuse.git
 
 1. Haz una copia de seguridad de tus archivos importantes. Si vas a actualizar la app, espera a que terminen las transferencias y expulsa los discos NTFS.
 2. Instala [macFUSE](https://macfuse.github.io/) si hace falta. Sigue las indicaciones de macOS para autorizarlo y reinicia el Mac si te lo pide.
-3. Abre el paquete en el Finder y autoriza la instalación con una cuenta de administrador. Incluye la app, el servicio en segundo plano y la opción de formato para Utilidad de Discos.
+3. Autoriza el paquete elegido con una cuenta de administrador. Con Light, tras el paso 4 conecta el disco y usa el Finder.
 4. Activa **NTFS Access** en **Ajustes del Sistema > Privacidad y seguridad > Acceso total al disco**. Comprueba el permiso después de actualizar.
-5. Conecta el disco y haz clic en el icono de NTFS Access en la barra de menús. Puede que veas **Explorando** y después **Montando…** en la barra lateral. Mantén el disco conectado.
-6. Selecciona el volumen bajo el nombre del disco. Cuando veas **Lectura y escritura** en verde, pulsa **Abrir**. También lo encontrarás en **Ubicaciones** en el Finder.
+5. **Full** · Conecta el disco y haz clic en el icono de NTFS Access en la barra de menús. Puede que veas **Explorando** y después **Montando…** en la barra lateral. Mantén el disco conectado.
+6. **Full** · Selecciona el volumen bajo el nombre del disco. Cuando veas **Lectura y escritura** en verde, pulsa **Abrir**. También lo encontrarás en **Ubicaciones** en el Finder.
 
 La app lleva una firma local. El instalador carece de firma y de notarización de Apple. macOS puede bloquearlo o pedirte autorización. Usa la página de versiones del proyecto y comprueba la suma SHA-256.
 
@@ -40,15 +44,20 @@ La app usa el idioma de macOS de forma predeterminada. En **Ajustes > Idioma** p
 ## Uso diario
 
 - Organiza tus archivos y cambia el nombre de los volúmenes con permiso de escritura en el Finder. Haz clic derecho en el icono de la barra de menús para acceder a los controles rápidos. Salir de la app deja los volúmenes montados.
-- **Expulsar** afecta solo a la partición seleccionada. El botón cambia a **Montar**. Si expulsas el volumen en el Finder, actualizar la lista respeta tu decisión.
-- **Montar todo** aparece cuando al menos dos volúmenes NTFS están listos para montarse. **Expulsar todo** expulsa el disco completo, incluidas las particiones de otros formatos. Antes de desconectarlo, espera a que terminen las copias, cierra los archivos y comprueba que todos los volúmenes hayan desaparecido del Finder.
+- Selecciona el disco para ver sus particiones en orden físico. Despliega cada partición APFS en la barra lateral para ver sus volúmenes. macOS controla los que aparecen como **Sin gestionar**.
+- **Expulsar volumen** y **Montar volumen** solo afectan al volumen NTFS seleccionado. Si lo expulsas en el Finder, actualizar la lista respeta tu decisión.
+- **Montar todo** monta los volúmenes NTFS, APFS, exFAT, FAT y HFS+ disponibles. Si un controlador indica a macOS que puede montar un volumen ext2, ext3, ext4 o Btrfs, se solicita acceso de solo lectura. Los volúmenes bloqueados o incompatibles siguen visibles sin montarse. Usa Utilidad de Discos para desbloquear los cifrados.
+- **Expulsar todo** expulsa el disco completo, incluidos los volúmenes sin gestionar. Antes de desconectarlo, espera a que terminen las copias, cierra los archivos y comprueba que todos los volúmenes hayan desaparecido del Finder.
+- **Desmontado** se refiere a un solo volumen. Si ves **Disco sin expulsar**, déjalo conectado. Cierra los archivos de todos los volúmenes, incluidos los APFS, y vuelve a pulsar **Expulsar todo**.
 - Para preparar un disco vacío, abre **Utilidad de Discos**, comprueba el nombre y la capacidad y elige **Borrar** y **Windows NT File System (NTFS Access)**. **Se eliminarán todos los datos del destino seleccionado.** Esta versión no permite reducir particiones NTFS. La herramienta de particionado solo ofrece una vista previa.
 
 ## Actualizaciones y privacidad
 
-**¿Usas la versión 1.0.4?** En **Ajustes**, pulsa **Buscar actualizaciones** y después **Ver versión 1.0.5**. Descarga **`NTFSAccess-installer.pkg`** de GitHub. Espera a que terminen las transferencias, expulsa los discos NTFS y abre el instalador. La búsqueda es automática y tú decides cuándo instalar la actualización.
+**¿Usas la versión 1.0.4 o 1.0.5?** En **Ajustes**, pulsa **Buscar actualizaciones** y después **Ver versión**. Descarga `NTFSAccess-installer.pkg` (Full) / `NTFSAccess-Light-installer.pkg` (Light) de GitHub una última vez. Termina las transferencias y expulsa los volúmenes NTFS antes de ejecutarlo.
 
-La app consulta GitHub cada semana sin incluir datos de discos, nombres de archivos ni registros. Puedes desactivar la consulta en **Ajustes** para trabajar sin conexión.
+Full busca actualizaciones cada semana. Si solo cambia la interfaz, actualiza y reinicia la app sin expulsar discos ni introducir la contraseña de administrador. Para actualizar el motor, termina las transferencias, expulsa los volúmenes NTFS y autoriza la instalación. En Light, descarga el instalador de Light manualmente.
+
+No se envían datos de discos, nombres de archivos ni registros. Desactiva **Descargar actualizaciones automáticamente** para trabajar sin conexión.
 
 ## Solución de problemas
 

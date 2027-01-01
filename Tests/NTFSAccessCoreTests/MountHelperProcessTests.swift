@@ -816,80 +816,26 @@ final class MountHelperProcessTests: XCTestCase {
         XCTAssertTrue(String(decoding: buffer.snapshot.data, as: UTF8.self).contains("14 bytes omitted"))
     }
 
-    func testBundledToolPathResolvesInsideAppBundle() throws {
-        let temporaryDirectory = try makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
-
-        let executable = temporaryDirectory
-            .appendingPathComponent("NTFS Access.app/Contents/MacOS/NTFSMenuApp")
-        let tool = temporaryDirectory
-            .appendingPathComponent("NTFS Access.app/Contents/Library/NTFSAccess/toolchain/bin/ntfs-3g")
-
-        try FileManager.default.createDirectory(
-            at: executable.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try FileManager.default.createDirectory(
-            at: tool.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        FileManager.default.createFile(atPath: executable.path, contents: Data())
-        FileManager.default.createFile(atPath: tool.path, contents: Data())
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
-
-        XCTAssertEqual(
-            MountHelperProcess.bundledToolPath(named: "ntfs-3g", appExecutablePath: executable.path),
-            tool.path
-        )
+    func testHelperUsesOnlyTheManagedToolchain() {
+        let managed = NTFSAccessPaths.managedToolchainBinPath + "/ntfs-3g"
+        let bundled = NTFSAccessPaths.appBundlePath + "/Contents/Library/NTFSAccess/toolchain/bin/ntfs-3g"
+        let fixtures = StubExecutableFileManager(executablePaths: [bundled, managed])
+        XCTAssertEqual(MountHelperProcess.resolveToolPath(named: "ntfs-3g", fileManager: fixtures,
+            trustedPath: { _, _ in true }), managed)
     }
 
-    func testResolveToolPathFallsBackToManagedLibraryToolchainForFilesystemHelper() throws {
-        let temporaryDirectory = try makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
-
-        let executable = temporaryDirectory
-            .appendingPathComponent("mount_ntfsaccess")
-        let managedTool = URL(fileURLWithPath: NTFSAccessPaths.managedToolchainBinPath)
-            .appendingPathComponent("ntfs-3g")
-
-        let fileManager = StubExecutableFileManager(executablePaths: [managedTool.path])
-
-        XCTAssertEqual(
-            MountHelperProcess.resolveToolPath(
-                named: "ntfs-3g",
-                appExecutablePath: executable.path,
-                fileManager: fileManager,
-                trustedPath: { _, _ in true }
-            ),
-            managedTool.path
-        )
+    func testHelperCannotFallBackToDashboardTools() {
+        let bundled = NTFSAccessPaths.appBundlePath + "/Contents/Library/NTFSAccess/toolchain/bin/ntfs-3g"
+        let fixtures = StubExecutableFileManager(executablePaths: [bundled])
+        XCTAssertNil(MountHelperProcess.resolveToolPath(named: "ntfs-3g", fileManager: fixtures,
+            trustedPath: { _, _ in true }))
     }
 
-    func testResolveToolPathSkipsAnUntrustedEarlierCandidate() throws {
-        let temporaryDirectory = try makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
-
-        let executable = temporaryDirectory
-            .appendingPathComponent("NTFS Access.app/Contents/MacOS/NTFSMenuApp")
-        let bundledTool = temporaryDirectory
-            .appendingPathComponent("NTFS Access.app/Contents/Library/NTFSAccess/toolchain/bin/ntfs-3g")
-        let managedTool = URL(fileURLWithPath: NTFSAccessPaths.managedToolchainBinPath)
-            .appendingPathComponent("ntfs-3g")
-        let fileManager = StubExecutableFileManager(executablePaths: [bundledTool.path, managedTool.path])
-        var checkedPaths: [String] = []
-
-        let resolved = MountHelperProcess.resolveToolPath(
-            named: "ntfs-3g",
-            appExecutablePath: executable.path,
-            fileManager: fileManager,
-            trustedPath: { path, _ in
-                checkedPaths.append(path)
-                return path == managedTool.path
-            }
-        )
-
-        XCTAssertEqual(resolved, managedTool.path)
-        XCTAssertEqual(checkedPaths, [bundledTool.path, managedTool.path])
+    func testHelperRejectsUntrustedManagedTool() {
+        let managed = NTFSAccessPaths.managedToolchainBinPath + "/ntfs-3g"
+        let fixtures = StubExecutableFileManager(executablePaths: [managed])
+        XCTAssertNil(MountHelperProcess.resolveToolPath(named: "ntfs-3g", fileManager: fixtures,
+            trustedPath: { _, _ in false }))
     }
 
     private func makeTemporaryDirectory() throws -> URL {

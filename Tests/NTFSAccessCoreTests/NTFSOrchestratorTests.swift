@@ -3078,7 +3078,8 @@ final class NTFSOrchestratorTests: XCTestCase {
             for state in result.volumes {
                 XCTAssertEqual(state.mode, .unmounted)
                 XCTAssertEqual(state.mountPoint, "")
-                XCTAssertTrue(state.reason.contains("User ejected"))
+                XCTAssertTrue(state.reason.contains("User unmounted this volume"))
+                XCTAssertFalse(state.reason.contains("ejected this drive"))
                 XCTAssertEqual(state.toDTO().presentationState, .ejected)
                 XCTAssertEqual(state.toDTO().statusColor, .gray)
                 XCTAssertEqual(state.toDTO().primaryAction, .retryMount)

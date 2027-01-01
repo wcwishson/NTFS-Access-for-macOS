@@ -103,6 +103,7 @@ struct SidebarToggle: View {
 struct DashboardSelection: Hashable {
     let disk: String
     let volume: String?
+    var sibling: String? = nil
 }
 
 struct DriveGroup: Identifiable {
@@ -110,15 +111,20 @@ struct DriveGroup: Identifiable {
     let rows: [VolumeStatusRow]
     var first: VolumeStatusRow { rows[0] }
 
-    var attachmentToken: String? {
+    let attachmentToken: String?
+
+    init(id: String, rows: [VolumeStatusRow]) {
+        self.id = id
+        self.rows = rows
+        // Validate this immutable set of device names once for all its controls.
         guard let token = rows.first?.driveEjectToken, !token.isEmpty,
               Set(rows.map(\.stableIdentity)).count == rows.count,
               rows.allSatisfy({
                   !$0.stableIdentity.isEmpty && $0.driveEjectToken == token && $0.parentWholeDisk == id &&
                       PhysicalDriveIdentity.wholeDiskBSDName(from: $0.deviceIdentifier) == id
               })
-        else { return nil }
-        return token
+        else { attachmentToken = nil; return }
+        attachmentToken = token
     }
 
     var mountCandidates: [VolumeStatusRow] { rows.filter(\.readyForBulkMount) }
@@ -138,12 +144,25 @@ final class DriveDashboard: ObservableObject {
     private var active = false
     private var readingSpace = false
     private var spaceGeneration = 0
-    private var bulkTask: Task<Void, Never>?
+    private var mountRefresh: Task<Void, Never>?
+    private var nextInventory = ContinuousClock.now
+    private var nextFreeSpace = ContinuousClock.now
+    @Published private(set) var layouts: [String: DriveLayout] = [:]
+    @Published private(set) var mountIssue: (token: String, message: String)?
+    private var mountSession: UUID?
     private var driveTask: Task<Void, Never>?
     private var readingAttachment: DriveStorage.Attachment?
+    private struct DriveReading {
+        let attachment: DriveStorage.Attachment
+        let info: DriveInfo?
+        let expires: ContinuousClock.Instant
+    }
+    private var readings: [String: DriveReading] = [:]
     @Published private(set) var driveInfo: DriveInfo?
     @Published private(set) var readingDrive = false
-    @Published private(set) var snapshot = DashboardSnapshot.initial
+    @Published private(set) var snapshot = DashboardSnapshot.initial {
+        didSet { if snapshot.rows != oldValue.rows { rebuildGroups() } }
+    }
     @Published private(set) var storage: [String: DriveStorage] = [:]
     @Published private(set) var launch = AppLaunchConfiguration(startWithMacEnabled: false, startMinimized: false)
     @Published private(set) var mountProgress: (disk: String, index: Int, count: Int)?
@@ -152,23 +171,53 @@ final class DriveDashboard: ObservableObject {
     @Published var columnVisibility: NavigationSplitViewVisibility = .all
     var sidebarAction: String { words(columnVisibility == .detailOnly ? "Show Sidebar" : "Hide Sidebar") }
 
+    func layout(_ group: DriveGroup) -> DriveLayout? {
+        group.attachmentToken.flatMap { layouts[$0] }
+    }
+
     var selectedDisk: String? { sidebarSelection?.disk }
     var selectedVolume: String? { sidebarSelection?.volume }
     @Published var notice: String?
     @Published var settingsOpen = false
     @Published var automaticUpdates: Bool {
-        didSet { defaults.set(automaticUpdates, forKey: "AutomaticUpdateChecks") }
+        didSet {
+            defaults.set(automaticUpdates, forKey: "AutomaticUpdateChecks")
+            updates.automaticChanged(enabled: automaticUpdates)
+        }
     }
-    @Published private(set) var checking = false
-    @Published private(set) var checkStatus: String?
-    @Published private(set) var availableVersion: String?
+    let updates: UpdateController
+    var updateTitle: String {
+        switch updates.phase {
+        case .idle: words("Check for updates")
+        case .checking: words("Checking…")
+        case let .downloading(progress): words("Downloading…") + " " + String(progress) + "%"
+        case let .ready(version): words("Update & Restart") + " (" + version + ")"
+        case .installing: words("Installing…")
+        case .retry: words("Retry download")
+        }
+    }
+
+    func updateAction() {
+        if case .ready = updates.phase {
+            guard !snapshot.isLoading, mountingGroup == nil, arrivals.isEmpty,
+                  !snapshot.rows.contains(where: { $0.activity != nil }) else {
+                updates.status = UpdateError.busy.rawValue
+                return
+            }
+            updates.restart()
+        } else { checkForUpdates(manual: true) }
+    }
+
     @Published var theme: String {
         didSet { defaults.set(theme, forKey: "Appearance"); updateAppearance() }
     }
     @Published var language: String {
         didSet {
             defaults.set(language, forKey: "DashboardLanguage")
-            if language != oldValue { onLanguageChange?() }
+            if language != oldValue {
+                words = DashboardStrings(language)
+                onLanguageChange?()
+            }
         }
     }
     var onLanguageChange: (() -> Void)?
@@ -177,11 +226,15 @@ final class DriveDashboard: ObservableObject {
     }
     var applyAppearance: ((NSAppearance?) -> Void)?
     private let defaults: UserDefaults
-    var words: DashboardStrings { DashboardStrings(language) }
-    @Published private(set) var arrivals: [DriveArrival] = []
+    private(set) var words: DashboardStrings
+    @Published private(set) var arrivals: [DriveArrival] = [] {
+        didSet { if arrivals != oldValue { rebuildGroups() } }
+    }
     private var arrivalRefresh: Task<Void, Never>?
-    var groups: [DriveGroup] {
-        DriveGroup.group(snapshot.rows.filter { row in
+    private(set) var groups: [DriveGroup] = []
+
+    private func rebuildGroups() {
+        groups = DriveGroup.group(snapshot.rows.filter { row in
             !arrivals.contains(where: { $0.device == row.deviceIdentifier })
         })
     }
@@ -219,15 +272,28 @@ final class DriveDashboard: ObservableObject {
         self.launchPreferences = launchPreferences
         self.defaults = defaults
         automaticUpdates = defaults.object(forKey: "AutomaticUpdateChecks") as? Bool ?? true
-        if let data = defaults.data(forKey: "LastRelease"),
-           let release = try? JSONDecoder().decode(ReleaseCheck.self, from: data),
-           release.installed == ReleaseCheck.current, release.available {
-            availableVersion = release.latest
-        }
+        updates = UpdateController(defaults: defaults)
         theme = defaults.string(forKey: "Appearance") ?? "system"
-        language = defaults.string(forKey: "DashboardLanguage") ?? "system"
+        let initialLanguage = defaults.string(forKey: "DashboardLanguage") ?? "system"
+        language = initialLanguage
+        words = DashboardStrings(initialLanguage)
         tips = defaults.object(forKey: "ShowTips") as? Bool ?? true
         actions.onChange = { [weak self] in self?.update($0) }
+        updates.changed = { [weak self] in self?.objectWillChange.send() }
+        updates.restore()
+        NotificationCenter.default.addObserver(self, selector: #selector(localeChanged),
+            name: NSLocale.currentLocaleDidChangeNotification, object: nil)
+    }
+
+    @objc private nonisolated func localeChanged() {
+        Task { @MainActor [weak self] in
+            guard let self, language == "system" else { return }
+            let current = DashboardStrings(language)
+            guard words.code != current.code else { return }
+            objectWillChange.send()
+            words = current
+            onLanguageChange?()
+        }
     }
 
     func toggleSidebar() {
@@ -247,27 +313,11 @@ final class DriveDashboard: ObservableObject {
     }
 
     func checkForUpdates(manual: Bool = false) {
-        let last = defaults.object(forKey: "LastReleaseCheck") as? Date
-        guard !checking, manual || ReleaseCheck.due(enabled: automaticUpdates, lastAttempt: last) else { return }
-        checking = true
-        defaults.set(Date(), forKey: "LastReleaseCheck")
-        Task {
-            defer { checking = false }
-            do {
-                let result = try await ReleaseCheck.latestRelease()
-                defaults.set(try JSONEncoder().encode(result), forKey: "LastRelease")
-                availableVersion = result.available ? result.latest : nil
-                checkStatus = result.available ? nil : "Up to date"
-            } catch {
-                checkStatus = "Could not check for updates."
-            }
-        }
+        updates.check(manual: manual, automatic: automaticUpdates)
     }
 
-    func openProject(releases: Bool) {
-        if !NSWorkspace.shared.open(releases ? ReleaseCheck.releases : ReleaseCheck.repository) {
-            checkStatus = "Could not open GitHub."
-        }
+    func openProject() {
+        if !NSWorkspace.shared.open(ReleaseCheck.repository) { updates.status = "Could not open GitHub." }
     }
 
     var problemReport: ProblemReport {
@@ -293,17 +343,52 @@ final class DriveDashboard: ObservableObject {
 
     func stop() {
         active = false
+        mountRefresh?.cancel()
+        mountRefresh = nil
         settingsOpen = false
         spaceGeneration &+= 1
         storage = [:]
+        layouts = [:]
         updateDriveReading()
     }
 
-    func poll() {
-        // The menu and the dashboard share a single refresh, including when
-        // the window is closed. Storage collection still requires a visible window.
-        actions.refresh()
-        refreshSpace()
+    func poll(refreshDetails: Bool = true) {
+        // The fast path only asks for the service's in-memory snapshot.
+        if arrivals.isEmpty { actions.refresh() }
+        guard active, refreshDetails, !snapshot.rows.isEmpty else { return }
+        let now = ContinuousClock.now
+        if !readingSpace {
+            if now >= nextInventory {
+                refreshSpace()
+            } else if now >= nextFreeSpace {
+                refreshSelectedSpace()
+            }
+        }
+        updateDriveReading()
+    }
+
+    // Disk Arbitration covers Finder actions and unmanaged volumes, including
+    // APFS volumes whose BSD names differ from their physical store's name.
+    func mountChanged(device: String) {
+        guard active, mountRefresh == nil,
+              snapshot.rows.contains(where: { $0.deviceIdentifier == device || $0.parentWholeDisk == device }) ||
+              layouts.values.contains(where: { layout in
+                  layout.partitions.contains { $0.device == device || $0.volumes.contains { $0.device == device } }
+              }) else { return }
+        mountRefresh = Task { [weak self] in
+            // Several volumes can change together. Collect them in one pass.
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            guard let self, active else { return }
+            mountRefresh = nil
+            actions.refresh()
+            refreshSpace()
+        }
+    }
+
+    private func refreshSelectedSpace() {
+        guard let id = selectedVolume, let row = selection?.rows.first(where: { $0.id == id }),
+              !row.mountPoint.isEmpty, row.activity == nil else { return }
+        refreshSpace(only: row)
     }
 
     func select(_ group: DriveGroup, volume: String? = nil) {
@@ -319,26 +404,33 @@ final class DriveDashboard: ObservableObject {
               }) else { return }
         sidebarSelection = next
         updateDriveReading()
+        refreshSelectedSpace()
     }
 
     func rescan() {
+        readings.removeAll()
         actions.rescan()
         refreshSpace()
-        updateDriveReading(force: true)
+        updateDriveReading()
     }
 
-    // One reading per visit to a drive. A routine refresh of free space,
-    // including changes on sibling volumes, must not poll the SSD.
-    private func updateDriveReading(force: Bool = false) {
-        let row = active && selectedVolume == nil ? selection?.first : nil
+    // Reuse health and hardware information across visits, never across
+    // attachments. macOS can reuse the same disk number after a reconnect.
+    private func updateDriveReading() {
+        let row = active && selectedVolume == nil && sidebarSelection?.sibling == nil ? selection?.first : nil
         let attachment = row.flatMap { storage[$0.id]?.attachment }
-        guard attachment != readingAttachment || (force && attachment != nil && !readingDrive) else { return }
-        driveTask?.cancel()
-        driveTask = nil
-        if attachment != readingAttachment { driveInfo = nil }
-        readingAttachment = attachment
-        guard let row, let attachment else {
+        let changed = attachment != readingAttachment
+        if changed {
+            driveTask?.cancel()
+            driveTask = nil
+            readingAttachment = attachment
+            driveInfo = nil
             readingDrive = false
+        }
+        guard driveTask == nil, let row, let attachment else { return }
+        if let cached = readings[row.parentWholeDisk], cached.attachment == attachment,
+           ContinuousClock.now < cached.expires {
+            if changed { driveInfo = cached.info }
             return
         }
         readingDrive = true
@@ -349,6 +441,10 @@ final class DriveDashboard: ObservableObject {
                 try? DriveInfo.read(device: row.deviceIdentifier, parent: row.parentWholeDisk, expected: attachment)
             }.value
             guard let self, !Task.isCancelled, readingAttachment == attachment else { return }
+            readings[row.parentWholeDisk] = DriveReading(
+                attachment: attachment, info: result,
+                expires: ContinuousClock.now.advanced(by: .seconds(result == nil ? 30 : 300))
+            )
             driveInfo = result
             readingDrive = false
             driveTask = nil
@@ -360,6 +456,8 @@ final class DriveDashboard: ObservableObject {
     }
 
     private func update(_ next: DashboardSnapshot) {
+        // A repeated reply may still resolve a pending arrival.
+        guard next != snapshot || !arrivals.isEmpty else { return }
         let previous = Set(Self.identities(snapshot.rows))
         let changed = previous != Set(Self.identities(next.rows))
         let pending = arrivals.count
@@ -370,11 +468,20 @@ final class DriveDashboard: ObservableObject {
             if arrivals.count != pending { Log.info("Dashboard received verified partition status") }
         }
         snapshot = next
+        if let issue = mountIssue, !next.rows.contains(where: {
+            $0.driveEjectToken == issue.token && $0.activity != .ejectingDrive
+        }) { mountIssue = nil }
         guard changed || pending != arrivals.count else { return }
+        let attached = Set(next.rows.map(\.parentWholeDisk))
+        readings = readings.filter { attached.contains($0.key) }
         if !next.rows.contains(where: { $0.driveSortKey == selectedDisk }) {
             sidebarSelection = groups.first.map { DashboardSelection(disk: $0.id, volume: nil) }
         } else if let selectedVolume, !next.rows.contains(where: { $0.id == selectedVolume && $0.driveSortKey == selectedDisk }) {
             sidebarSelection = selectedDisk.map { DashboardSelection(disk: $0, volume: nil) }
+        }
+        if let sibling = sidebarSelection?.sibling, let group = selection,
+           layout(group)?.partitions.contains(where: { $0.id == sibling || $0.volumes.contains { $0.id == sibling } }) != true {
+            select(group)
         }
         spaceGeneration &+= 1
         let unchanged = Set(Self.identities(next.rows).filter(previous.contains).compactMap(\.first))
@@ -383,11 +490,21 @@ final class DriveDashboard: ObservableObject {
         refreshSpace()
     }
 
-    private func refreshSpace() {
-        guard active, !readingSpace, !snapshot.rows.isEmpty else { return }
+    private func refreshSpace(only selected: VolumeStatusRow? = nil) {
+        guard active, !snapshot.rows.isEmpty else { return }
+        guard !readingSpace else {
+            // A device event during a read must trigger another full pass.
+            if selected == nil { spaceGeneration &+= 1 }
+            else { nextFreeSpace = .now }
+            return
+        }
         readingSpace = true
-        let rows = snapshot.rows
+        let now = ContinuousClock.now
+        if selected == nil { nextInventory = now.advanced(by: .seconds(30)) }
+        nextFreeSpace = now.advanced(by: .seconds(5))
+        let rows = selected.map { [$0] } ?? snapshot.rows
         let generation = spaceGeneration
+        let drives = selected == nil ? DriveGroup.group(rows) : []
         Task {
             let result = await Task.detached(priority: .utility) {
                 var metrics: [String: DriveStorage] = [:]
@@ -395,12 +512,44 @@ final class DriveDashboard: ObservableObject {
                     metrics[row.id] = DriveStorage.read(device: row.deviceIdentifier, parent: row.parentWholeDisk,
                                                         mountPoint: row.mountPoint)
                 }
-                return metrics
+                var layouts = [String: DriveLayout]()
+                for drive in drives {
+                    guard let token = drive.attachmentToken else { continue }
+                    let managed = Dictionary(drive.rows.map { ($0.deviceIdentifier, $0.displayName) },
+                                             uniquingKeysWith: { first, _ in first })
+                    layouts[token] = DriveLayout.read(disk: drive.id, token: token, managed: managed)
+                }
+                return (metrics, layouts)
             }.value
             readingSpace = false
             guard generation == spaceGeneration else { refreshSpace(); return }
-            if active, storage != result {
-                storage = result
+            guard active else { return }
+            if let selected {
+                if storage[selected.id] != result.0[selected.id] {
+                    storage[selected.id] = result.0[selected.id]
+                }
+                return
+            }
+            // Disk Arbitration may still be publishing a newly attached drive.
+            // Retry incomplete inventories promptly, even if no new event arrives.
+            if result.0.count < rows.count || drives.contains(where: { drive in
+                drive.attachmentToken.map { result.1[$0] == nil } ?? false
+            }) {
+                nextInventory = ContinuousClock.now.advanced(by: .seconds(2))
+            }
+            if layouts != result.1 {
+                layouts = result.1
+                if let id = sidebarSelection?.sibling, let group = selection,
+                   layout(group)?.partitions.contains(where: { $0.id == id || $0.volumes.contains { $0.id == id } }) != true {
+                    select(group)
+                }
+                if let issue = mountIssue, let fresh = layouts[issue.token],
+                   fresh.partitions.allSatisfy({ !$0.volumes.isEmpty && $0.volumes.allSatisfy(\.mounted) }) {
+                    mountIssue = nil
+                }
+            }
+            if storage != result.0 {
+                storage = result.0
                 updateDriveReading()
             }
         }
@@ -425,31 +574,46 @@ final class DriveDashboard: ObservableObject {
     }
 
     func mountAll(_ group: DriveGroup) {
-        let targets = group.mountCandidates
-        guard mountingGroup == nil, let token = group.attachmentToken, targets.count > 1 else { return }
-        mountProgress = (group.id, 1, targets.count)
-        bulkTask = Task { [weak self] in
-            defer { self?.mountProgress = nil; self?.bulkTask = nil }
-            for (index, target) in targets.enumerated() {
-                guard let self, !Task.isCancelled,
-                      let live = groups.first(where: { $0.id == group.id }), live.attachmentToken == token,
-                      !live.rows.contains(where: { $0.activity != nil }),
-                      let current = live.rows.first(where: { $0.id == target.id }),
-                      current.deviceIdentifier == target.deviceIdentifier, current.readyForBulkMount else { return }
-                mountProgress = (group.id, index + 1, targets.count)
-                actions.toggleMount(row: current)
-                // Wait for the post-action snapshot before issuing another mount.
-                repeat {
-                    try? await Task.sleep(for: .milliseconds(1100))
-                    guard !Task.isCancelled, let row = snapshot.rows.first(where: { $0.id == target.id }),
-                          row.deviceIdentifier == target.deviceIdentifier, row.parentWholeDisk == group.id,
-                          row.driveEjectToken == token, row.actionFailure == nil else { return }
-                    if row.activity == nil {
-                        guard row.modeRawValue == VolumeMode.readWrite.rawValue, !row.mountPoint.isEmpty else { return }
-                        break
-                    }
-                } while true
+        guard mountingGroup == nil, let token = group.attachmentToken, let expected = layout(group),
+              !group.rows.contains(where: { $0.activity != nil }) else { return }
+        let count = group.mountCandidates.count + expected.nativeCandidates.count
+        guard count > 0 else { return }
+        let disk = group.id
+        let session = UUID()
+        mountSession = session
+        mountIssue = nil
+        mountProgress = (disk, 1, count)
+        Task { [weak self] in
+            let progress: @Sendable (Int, Int) -> Void = { [weak self] index, total in
+                Task { @MainActor in
+                    guard self?.mountSession == session else { return }
+                    self?.mountProgress = (disk, index, total)
+                }
             }
+            let issue = await Task.detached(priority: .userInitiated) { () -> String? in
+                do {
+                    let client = XPCClient()
+                    let commands = try DriveCommands(disk: disk, rows: client.getVolumeStatesSync(), expected: token)
+                    guard commands.layout()?.sameMedia(as: expected) == true else {
+                        return "Drive changed. Rescan and try again."
+                    }
+                    let result = try commands.mountAll(client: client, progress: progress)
+                    guard !result.offline.isEmpty else { return nil }
+                    return result.locked.count == result.offline.count
+                        ? "Unlock the remaining volumes in Disk Utility."
+                        : "Some volumes are still offline. Check their status below."
+                } catch {
+                    return "Mount All stopped. Check the drive and rescan."
+                }
+            }.value
+            guard let self, mountSession == session else { return }
+            mountSession = nil
+            mountProgress = nil
+            if let issue, groups.contains(where: { $0.attachmentToken == token }) {
+                mountIssue = (token, issue)
+            }
+            actions.refresh()
+            refreshSpace()
         }
     }
 }

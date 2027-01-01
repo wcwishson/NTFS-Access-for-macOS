@@ -54,6 +54,9 @@ final class DriveArrivalMonitor {
             DARegisterDiskAppearedCallback(session, nil, { disk, context in
                 MainActor.assumeIsolated { monitor(context)?.describe(disk, changed: false) }
             }, context)
+            DARegisterDiskDisappearedCallback(session, nil, { disk, context in
+                MainActor.assumeIsolated { monitor(context)?.mountChanged(disk) }
+            }, context)
             DARegisterDiskDescriptionChangedCallback(session, nil, [kDADiskDescriptionVolumePathKey] as CFArray,
                 { disk, _, context in
                     MainActor.assumeIsolated { monitor(context)?.describe(disk, changed: true) }
@@ -101,9 +104,15 @@ final class DriveArrivalMonitor {
         }
     }
 
+    private func mountChanged(_ disk: DADisk) {
+        guard let name = DADiskGetBSDName(disk) else { return }
+        dashboard?.mountChanged(device: String(cString: name))
+    }
+
     private func describe(_ disk: DADisk, changed: Bool) {
         guard let dashboard, let name = DADiskGetBSDName(disk) else { return }
         let device = String(cString: name)
+        dashboard.mountChanged(device: device)
         guard dashboard.arrivals.contains(where: { $0.device == device }) ||
                 (changed && dashboard.snapshot.rows.contains(where: {
                     $0.deviceIdentifier == device && $0.activity == nil && !$0.mountPoint.isEmpty

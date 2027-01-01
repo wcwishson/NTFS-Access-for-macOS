@@ -30,6 +30,27 @@ struct DashboardStrings: Sendable {
 
     // English | Chinese | Arabic | French | Russian | Spanish
     private static let catalog = """
+    Entire drive|整个硬盘|القرص بأكمله|Disque entier|Весь диск|Disco completo
+    Partitions|分区|الأقسام|Partitions|Разделы|Particiones
+    Partition|分区|القسم|Partition|Раздел|Partición
+    Partition capacity|分区容量|سعة القسم|Capacité de la partition|Ёмкость раздела|Capacidad de la partición
+    Mount Volume|挂载宗卷|تركيب وحدة التخزين|Monter le volume|Подключить том|Montar volumen
+    Eject Volume|推出宗卷|إخراج وحدة التخزين|Éjecter le volume|Извлечь том|Expulsar volumen
+    Mount only this volume.|仅挂载此宗卷。|تركيب وحدة التخزين هذه فقط.|Monter ce volume uniquement.|Подключить только этот том.|Montar solo este volumen.
+    Mount all available volumes on this drive.|挂载此硬盘上所有可用的宗卷。|تركيب جميع وحدات التخزين المتاحة على هذا القرص.|Monter tous les volumes disponibles sur ce disque.|Подключить все доступные тома диска.|Montar todos los volúmenes disponibles del disco.
+    Not managed|非托管|غير مُدار|Non géré|Вне управления|Sin gestionar
+    Not managed by NTFS Access|此宗卷不由 NTFS Access 管理|لا يديره NTFS Access|Non géré par NTFS Access|NTFS Access не управляет этим томом|NTFS Access no gestiona este volumen
+    Locked|已锁定|مقفل|Verrouillé|Заблокирован|Bloqueado
+    Unknown format|未知格式|تنسيق غير معروف|Format inconnu|Неизвестный формат|Formato desconocido
+    Unlock this volume in Disk Utility.|请在磁盘工具中解锁此宗卷。|افتح قفل وحدة التخزين هذه في أداة القرص.|Déverrouillez ce volume dans Utilitaire de disque.|Разблокируйте том в Дисковой утилите.|Desbloquea el volumen en Utilidad de Discos.
+    Mount All skips this volume.|“全部挂载”会跳过此宗卷。|يتخطى «تركيب الكل» وحدة التخزين هذه.|« Tout monter » ignore ce volume.|«Подключить все» пропускает этот том.|«Montar todo» omite este volumen.
+    Mount All requests read-only access.|“全部挂载”会请求以只读方式挂载此宗卷。|يطلب «تركيب الكل» الوصول للقراءة فقط.|« Tout monter » demande un accès en lecture seule.|«Подключить все» запрашивает доступ только для чтения.|«Montar todo» solicita acceso de solo lectura.
+    Wait for transfers to finish, close open files and try Eject All again.|请等待文件传输完成，关闭打开的文件，然后再次点按“全部推出”。|انتظر انتهاء نقل الملفات، ثم أغلق الملفات المفتوحة وأعِد محاولة «إخراج الكل».|Attendez la fin des transferts, fermez les fichiers ouverts et réessayez « Tout éjecter ».|Дождитесь завершения передачи данных, закройте открытые файлы и снова нажмите «Извлечь все».|Espera a que terminen las transferencias, cierra los archivos abiertos y vuelve a pulsar «Expulsar todo».
+    Unlock the remaining volumes in Disk Utility.|请在磁盘工具中解锁其余宗卷。|افتح قفل وحدات التخزين المتبقية في أداة القرص.|Déverrouillez les volumes restants dans Utilitaire de disque.|Разблокируйте остальные тома в Дисковой утилите.|Desbloquea los volúmenes restantes en Utilidad de Discos.
+    Some volumes are still offline. Check their status below.|部分宗卷尚未挂载，请查看下方状态。|بعض الوحدات غير مركّبة. تحقق من حالتها أدناه.|Certains volumes restent démontés. Vérifiez leur état ci-dessous.|Часть томов не подключена. Проверьте их состояние ниже.|Algunos volúmenes siguen sin montar. Consulta su estado abajo.
+    Mount All stopped. Check the drive and rescan.|“全部挂载”已停止。请检查硬盘并重新扫描。|توقف تركيب الكل. تحقق من القرص وأعد الفحص.|Montage interrompu. Vérifiez le disque et relancez l’analyse.|Подключение прервано. Проверьте диск и повторите сканирование.|Montaje interrumpido. Revisa el disco y vuelve a escanear.
+    Drive changed. Rescan and try again.|硬盘已更改，请重新扫描后重试。|تغير القرص. أعد الفحص وحاول مجددًا.|Le disque a changé. Relancez l’analyse et réessayez.|Диск изменился. Повторите сканирование и попробуйте снова.|El disco ha cambiado. Vuelve a escanear e inténtalo de nuevo.
+    Partition details unavailable. Showing NTFS only.|暂时无法读取分区信息，仅显示 NTFS 宗卷。|تفاصيل الأقسام غير متاحة. تظهر وحدات NTFS فقط.|Partitions indisponibles. Seuls les volumes NTFS sont affichés.|Нет сведений о разделах. Показаны только тома NTFS.|Detalles de particiones no disponibles. Solo se muestra NTFS.
     External|外置设备|خارجية|Externes|Внешние|Externos
     Sidebar|边栏|الشريط الجانبي|Barre latérale|Боковая панель|Barra lateral
     Show Sidebar|显示边栏|إظهار الشريط الجانبي|Afficher la barre latérale|Показать боковую панель|Mostrar barra lateral
@@ -38,7 +59,8 @@ struct DashboardStrings: Sendable {
     Volumes|宗卷|وحدات التخزين|Volumes|Тома|Volúmenes
     Volume|宗卷|وحدة التخزين|Volume|Том|Volumen
     Drive|硬盘|القرص|Disque|Диск|Disco
-    Mounted|已挂载|مركّب|Montés|Подключено|Montados
+    Mounted|已挂载|مركّب|Monté|Подключён|Montado
+    Mounted volumes|已挂载|الوحدات المركّبة|Volumes montés|Подключено|Volúmenes montados
     Open in Finder|在访达中打开|فتح في فايندر|Ouvrir dans le Finder|Открыть в Finder|Abrir en Finder
     Open|打开|فتح|Ouvrir|Открыть|Abrir
     Mount|挂载|تركيب|Monter|Подключить|Montar
@@ -94,9 +116,24 @@ struct DashboardStrings: Sendable {
     Nothing is sent. Review before copying.|不会发送任何信息。复制前请先检查。|لن يتم إرسال أي شيء. راجع التقرير قبل النسخ.|Aucun envoi. Vérifiez le rapport avant de le copier.|Ничего не отправляется. Проверьте отчёт перед копированием.|No se envía nada. Revísalo antes de copiar.
     Copy|复制|نسخ|Copier|Копировать|Copiar
     Copied|已复制|تم النسخ|Copié|Скопировано|Copiado
-    Check GitHub weekly|每周在 GitHub 检查更新|البحث عن تحديثات أسبوعيًا على GitHub|Vérifier les mises à jour sur GitHub chaque semaine|Проверять обновления на GitHub еженедельно|Buscar actualizaciones en GitHub cada semana
+    Download updates automatically|自动下载更新|تنزيل التحديثات تلقائيًا|Télécharger les mises à jour automatiquement|Загружать обновления автоматически|Descargar actualizaciones automáticamente
+    Checks GitHub weekly. You choose when to restart.|每周检查 GitHub，由你决定何时重启应用。|يتحقق من GitHub أسبوعيًا. أنت تختار موعد إعادة التشغيل.|Vérification sur GitHub chaque semaine. Vous choisissez quand relancer l’app.|Проверка GitHub раз в неделю. Вы выбираете время перезапуска.|Se consulta GitHub cada semana. Tú decides cuándo reiniciar la app.
     Check for updates|检查更新|البحث عن تحديثات|Rechercher des mises à jour|Проверить обновления|Buscar actualizaciones
-    View update|查看更新|عرض التحديث|Voir la version|Версия|Ver versión
+    Dashboard|管理界面|لوحة التحكم|Interface|Интерфейс|Panel
+    Engine|引擎|المحرك|Moteur|Движок|Motor
+    Dashboard only. Drives stay connected.|仅更新管理界面，硬盘保持连接。|تحديث الواجهة فقط. تبقى الأقراص متصلة.|Interface uniquement. Les disques restent connectés.|Обновится только интерфейс. Диски останутся подключёнными.|Solo se actualiza la interfaz. Los discos siguen conectados.
+    Engine update. Eject NTFS volumes first.|更新引擎前，请先推出 NTFS 宗卷。|تحديث المحرك. أخرج وحدات NTFS أولاً.|Mise à jour du moteur. Éjectez d’abord les volumes NTFS.|Обновление движка. Сначала извлеките тома NTFS.|Actualización del motor. Expulsa primero los volúmenes NTFS.
+    Update & Restart|更新并重启应用|تحديث وإعادة تشغيل التطبيق|Mettre à jour et relancer|Обновить и перезапустить|Actualizar y reiniciar
+    Downloading…|正在下载…|جارٍ التنزيل…|Téléchargement…|Загрузка…|Descargando…
+    Installing…|正在安装…|جارٍ التثبيت…|Installation…|Установка…|Instalando…
+    Retry download|重新下载|إعادة التنزيل|Réessayer le téléchargement|Скачать ещё раз|Reintentar descarga
+    Update verification failed. Try again later.|更新验证失败，请稍后重试。|تعذر التحقق من التحديث. حاول لاحقًا.|Échec de la vérification. Réessayez plus tard.|Не удалось проверить обновление. Повторите позже.|No se pudo verificar la actualización. Inténtalo más tarde.
+    Could not download the update.|无法下载更新。|تعذر تنزيل التحديث.|Téléchargement impossible.|Не удалось загрузить обновление.|No se pudo descargar la actualización.
+    Finish transfers and eject NTFS volumes before updating.|请先完成文件传输并推出 NTFS 宗卷。|أكمل نقل الملفات وأخرج وحدات NTFS قبل التحديث.|Terminez les transferts et éjectez les volumes NTFS avant la mise à jour.|Завершите передачу файлов и извлеките тома NTFS перед обновлением.|Termina las transferencias y expulsa los volúmenes NTFS antes de actualizar.
+    Wait for drive operations to finish, then try again.|请等待磁盘操作完成后重试。|انتظر اكتمال عمليات القرص ثم حاول مجددًا.|Attendez la fin des opérations sur le disque, puis réessayez.|Дождитесь завершения операций с диском и повторите попытку.|Espera a que terminen las operaciones del disco y vuelve a intentarlo.
+    Update cancelled.|已取消更新。|أُلغي التحديث.|Mise à jour annulée.|Обновление отменено.|Actualización cancelada.
+    Finish the update in macOS Installer.|请在 macOS 安装器中完成更新。|أكمل التحديث في مثبّت macOS.|Terminez la mise à jour dans le programme d’installation de macOS.|Завершите обновление в установщике macOS.|Termina la actualización en el instalador de macOS.
+    Update failed. Try again.|更新失败，请重试。|تعذر التحديث. حاول مجددًا.|Échec de la mise à jour. Réessayez.|Не удалось обновить. Повторите попытку.|No se pudo actualizar. Vuelve a intentarlo.
     Checking…|正在检查…|جارٍ البحث…|Recherche…|Проверка…|Buscando…
     Up to date|已是最新版本|أحدث إصدار مثبّت|À jour|Установлена последняя версия|Al día
     Could not check for updates.|无法检查更新。|تعذّر التحقق من التحديثات.|Impossible de rechercher les mises à jour.|Не удалось проверить обновления.|No se pudieron buscar actualizaciones.
@@ -140,7 +177,9 @@ struct DashboardStrings: Sendable {
     Full Disk Access refresh needed|请重新授权完全磁盘访问权限|جدّد إذن الوصول الكامل للقرص|Renouvelez l’accès complet au disque|Обновите полный доступ к диску|Renueva el acceso total al disco
     macFUSE unavailable|macFUSE 不可用|macFUSE غير متاح|macFUSE indisponible|macFUSE недоступен|macFUSE no disponible
     Windows cleanup needed|需在 Windows 中检查|يلزم الفحص في Windows|Vérification requise dans Windows|Нужна проверка в Windows|Se requiere una revisión en Windows
-    Ejected|已推出|تم الإخراج|Éjecté|Извлечён|Expulsado
+    Unmounted|未挂载|غير مركّب|Démonté|Не подключён|Desmontado
+    Drive not ejected. Keep it connected.|硬盘未推出，请勿拔出。|لم يتم إخراج القرص. أبقه متصلاً.|Disque non éjecté. Laissez-le branché.|Диск не извлечён. Не отключайте его.|Disco sin expulsar. Déjalo conectado.
+    Check Finder and try Eject All again.|请检查访达，然后再次点击“全部推出”。|تحقق من فايندر وحاول إخراج الكل مرة أخرى.|Vérifiez le Finder et réessayez « Tout éjecter ».|Проверьте Finder и снова нажмите «Извлечь все».|Revisa Finder y vuelve a pulsar «Expulsar todo».
     Scanning|正在扫描|جارٍ الفحص|Analyse en cours|Поиск дисков|Explorando
     Disconnected|已断开连接|غير متصل|Déconnecté|Отключён|Desconectado
     Ignored|已忽略|تم التجاهل|Ignoré|Пропущен|Omitido

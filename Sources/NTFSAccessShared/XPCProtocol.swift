@@ -9,6 +9,7 @@ public protocol NTFSAccessXPCProtocol {
 
     // Mutating calls. The privileged daemon authorizes these from the
     // NSXPCConnection identity; clients must not provide their own identity.
+    func installSignedUpdate(_ identifier: String, version: String, approval: Data, reply: @escaping (OperationResultDTO) -> Void)
     func scanNow(_ reply: @escaping (OperationResultDTO) -> Void)
     func scanNowBlocking(_ reply: @escaping (OperationResultDTO) -> Void)
     func retryMounts(_ reply: @escaping (OperationResultDTO) -> Void)
@@ -51,6 +52,7 @@ public enum XPCInterfaceFactory {
         )
         let operationResultReplyClasses = NSSet(array: [OperationResultDTO.self]) as! Set<AnyHashable>
         let operationSelectors: [Selector] = [
+            #selector(NTFSAccessXPCProtocol.installSignedUpdate(_:version:approval:reply:)),
             #selector(NTFSAccessXPCProtocol.scanNow(_:)),
             #selector(NTFSAccessXPCProtocol.scanNowBlocking(_:)),
             #selector(NTFSAccessXPCProtocol.retryMounts(_:)),

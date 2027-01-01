@@ -111,8 +111,14 @@ final class AppController: NSObject, NSApplicationDelegate {
         statusMenu.addItem(show)
         statusMenu.autoenablesItems = false
         if !dashboard.snapshot.rows.isEmpty { statusMenu.addItem(.separator()) }
+        for group in dashboard.groups where group.rows.contains(where: { $0.driveIssue != nil }) {
+            let warning = NSMenuItem(title: group.first.driveDisplayName + " · " + t("Drive not ejected. Keep it connected."),
+                                     action: nil, keyEquivalent: "")
+            warning.isEnabled = false
+            statusMenu.addItem(warning)
+        }
         for row in dashboard.snapshot.rows {
-            let label = row.activity?.rawValue ?? row.mountButtonTitle
+            let label = row.activity?.rawValue ?? row.scopedButtonTitle
             let button = NSMenuItem(title: t(label) + " " + row.displayName + " (" + row.deviceIdentifier + ")",
                                     action: #selector(toggleVolume(_:)), keyEquivalent: "")
             button.target = self
@@ -133,11 +139,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         theme.submenu = choices
         statusMenu.addItem(theme)
-        let updateName = dashboard.availableVersion.map { t("View update") + " " + $0 }
-            ?? t(dashboard.checking ? "Checking…" : "Check for updates")
-        let updates = NSMenuItem(title: updateName, action: #selector(manualUpdate), keyEquivalent: "")
-        updates.isEnabled = !dashboard.checking
-        updates.toolTip = dashboard.checkStatus.map { t($0) }
+        let updates = NSMenuItem(title: dashboard.updateTitle, action: #selector(manualUpdate), keyEquivalent: "")
+        updates.isEnabled = !dashboard.updates.phase.busy
+        updates.toolTip = dashboard.updates.status.map { t($0) }
         updates.target = self
         statusMenu.addItem(updates)
         let disks = NSMenuItem(title: t("Disk Utility"), action: #selector(openDiskUtility), keyEquivalent: "")
@@ -152,8 +156,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     @objc private func reloadPreferences() { dashboard.reloadPreferences() }
     @objc private func checkIfDue() { dashboard.checkForUpdates() }
     @objc private func manualUpdate() {
-        if dashboard.availableVersion != nil { dashboard.openProject(releases: true) }
-        else { dashboard.checkForUpdates(manual: true) }
+        dashboard.updateAction()
     }
 
     @objc private func changeTheme(_ sender: NSMenuItem) {
@@ -171,11 +174,19 @@ final class AppController: NSObject, NSApplicationDelegate {
             else { self?.applyUnavailable(errorMessage: error) }
         }
         dashboard.poll()
-        pollTimer = Timer.scheduledTimer(timeInterval: 2, target: self, selector: #selector(handleTimerTick), userInfo: nil, repeats: true)
+        schedulePolling(visible: false)
+    }
+
+    private func schedulePolling(visible: Bool) {
+        let interval: TimeInterval = visible ? 1 : 2
+        guard pollTimer?.timeInterval != interval else { return }
+        pollTimer?.invalidate()
+        pollTimer = Timer.scheduledTimer(timeInterval: interval, target: self, selector: #selector(handleTimerTick),
+                                         userInfo: nil, repeats: true)
     }
 
     @objc private func handleTimerTick() {
-        dashboard.poll()
+        dashboard.poll(refreshDetails: dashboardWindowController.window?.isMiniaturized == false && !NSApp.isHidden)
     }
 
     @objc private func handleStatusItemClick(_ sender: Any?) {
@@ -212,11 +223,13 @@ final class AppController: NSObject, NSApplicationDelegate {
         shouldShowDashboardOnNextActivation = false
         NSApp.setActivationPolicy(.regular)
         dashboardWindowController.showWindow(nil)
+        schedulePolling(visible: true)
         dashboardWindowController.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
     private func dashboardDidClose() {
+        schedulePolling(visible: false)
         NSApp.setActivationPolicy(.accessory)
     }
 
@@ -227,6 +240,9 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func shouldShowDashboardAfterLaunch() -> Bool {
+        if CommandLine.arguments.contains("--dashboard-restart") {
+            return !AppLaunchPreferences.shared.startMinimized
+        }
         let serviceName = ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] ?? ""
         guard serviceName.hasSuffix("com.ntfsaccess.menu") else {
             return true
@@ -292,6 +308,9 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func notificationBody(for health: ServiceHealth, snapshot: ServiceStateSnapshot) -> String {
         let t = dashboardWindowController.words
+        if snapshot.lastWarning.hasPrefix("Drive not ejected.") || snapshot.lastError.hasPrefix("Drive not ejected.") {
+            return t("Drive not ejected. Keep it connected.")
+        }
         if t.code != "en" {
             switch health {
             case .healthy: return t("Service active")
